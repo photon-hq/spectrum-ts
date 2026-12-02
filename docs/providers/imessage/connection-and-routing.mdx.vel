@@ -96,7 +96,9 @@ When traffic to a dedicated line approaches its per-line capacity, Spectrum can 
 
 The SDK learns about your lines from the credentials it mints, and it re-mints them on a schedule — so a line provisioned (or deprovisioned) while your app is running is picked up at the next token renewal, not immediately.
 
-Until that renewal lands, a newly provisioned line is invisible to the process: it receives no inbound messages, and `space.create()` cannot route through it. Messages sent to it in that window are not delayed, they are not delivered to your app at all. Restart the process if you need a new line to take effect right away.
+Outbound calls don't wait for that renewal. When you send, create a space, or take any other action on a phone the process doesn't know yet, the SDK re-mints credentials once and retries, so a reply on a just-provisioned line goes out without a restart. If the refreshed credentials still don't list the phone, the call fails with `No iMessage client serves phone …`.
+
+Inbound is different: until the next renewal (or an outbound call that triggers one), the process is not subscribed to the new line, and messages sent to it in that window are not delivered to your app at all. Restart the process if you need inbound on a new line right away.
 
 <Note>
   On dedicated lines, two routing behaviors change the moment a second line appears, whether that happens at startup or mid-run:

@@ -604,6 +604,15 @@ interface ExtractCustomEventNames extends Fn {
     : never;
 }
 
+// Matches `createCustomEventStream` at runtime: object payloads are spread
+// with `platform`; primitive / null payloads are wrapped under `payload`.
+type AnnotateCustomEvent<
+  TPayload,
+  TPlatform extends string,
+> = TPayload extends object
+  ? TPayload & { platform: TPlatform }
+  : { platform: TPlatform; payload: TPayload };
+
 interface ToCustomEventVariant<EventName extends string> extends Fn {
   return: this["arg0"] extends PlatformProviderConfig<infer Def>
     ? [NonNullable<Def["events"]>] extends [never]
@@ -612,9 +621,10 @@ interface ToCustomEventVariant<EventName extends string> extends Fn {
         ? string extends keyof NonNullable<Def["events"]>
           ? never
           : EventName extends keyof NonNullable<Def["events"]>
-            ? InferEventPayload<NonNullable<Def["events"]>[EventName]> & {
-                platform: Def["name"];
-              }
+            ? AnnotateCustomEvent<
+                InferEventPayload<NonNullable<Def["events"]>[EventName]>,
+                Def["name"]
+              >
             : never
         : never
     : never;
@@ -901,6 +911,13 @@ export type PlatformInstance<Def extends AnyPlatformDef> = {
 // Project the optional `events?` slot onto the platform instance as flat
 // async-iterable properties. When `events` is undefined (the 99% case), this
 // resolves to `Record<never, never>` — no extra keys on the instance.
+type ReservedInstanceEventNames =
+  | ReservedNames
+  | "user"
+  | "space"
+  | "messages"
+  | PlatformWiseActionKey;
+
 type CustomEventInstanceProperties<Def extends AnyPlatformDef> = [
   NonNullable<Def["events"]>,
 ] extends [never]
@@ -912,7 +929,7 @@ type CustomEventInstanceProperties<Def extends AnyPlatformDef> = [
           [K in Exclude<
             keyof NonNullable<Def["events"]>,
             symbol | number
-          > as K extends ReservedNames ? never : K]: AsyncIterable<
+          > as K extends ReservedInstanceEventNames ? never : K]: AsyncIterable<
             InferEventPayload<NonNullable<Def["events"]>[K]>
           >;
         }

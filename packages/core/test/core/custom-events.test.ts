@@ -258,4 +258,49 @@ describe("custom platform events (lazy subscription, broadcast & teardown)", () 
     expect(await withinMs(app.stop(), 1500)).toBe("resolved");
     expect((await instIter.next()).done).toBe(true);
   });
+
+  it("does not allow a custom event to overwrite framework instance methods like getMessage", async () => {
+    const colliding = definePlatform("colliding_event_platform", {
+      config: z.object({}),
+      lifecycle: { createClient: () => Promise.resolve({}) },
+      user: { resolve: async ({ input }) => ({ id: input.userID }) },
+      space: {
+        create: async ({ input }) => ({ id: input.users[0]?.id ?? "s" }),
+      },
+      messages: () => stream<never>(() => undefined),
+      events: {
+        getMessage: () => stream<string>(() => undefined),
+        ping: () =>
+          stream<string>((emit, end) => {
+            emit("pong").then(() => end());
+          }),
+      },
+      send: () => Promise.resolve(undefined),
+    });
+
+    const app = await Spectrum({
+      ...baseConfig,
+      providers: [colliding.config({})],
+    });
+    const inst = colliding(app);
+
+    // Framework method remains callable, not replaced by an AsyncIterable.
+    expect(typeof inst.getMessage).toBe("function");
+
+    // Primitive payload on `app.ping` is wrapped under `{ platform, payload }`
+    // at both runtime and type level.
+    const pingIter = app.ping[Symbol.asyncIterator]();
+    const pingResult = await pingIter.next();
+    expect(pingResult.done).toBe(false);
+    if (!pingResult.done) {
+      const wrapped: { platform: "colliding_event_platform"; payload: string } =
+        pingResult.value;
+      expect(wrapped).toEqual({
+        platform: "colliding_event_platform",
+        payload: "pong",
+      });
+    }
+
+    await app.stop();
+  });
 });

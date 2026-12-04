@@ -272,8 +272,25 @@ function createPlatformInstance<
 
   // Add lazy flat event properties for custom events, matching `messages`
   // above: calling `platform(app)` must not start event subscriptions until a
-  // caller actually reads `platform.<event>`.
+  // caller actually reads `platform.<event>`. Never overwrite base instance
+  // members or framework-provided platform-wise methods (`getMessage`, etc.).
+  const reservedEventKeys = new Set<string>([
+    "user",
+    "space",
+    "messages",
+    ...PLATFORM_WISE_ACTION_KEYS,
+  ]);
   for (const eventName of Object.keys(customEvents)) {
+    if (reservedEventKeys.has(eventName)) {
+      platformLog.warn(
+        `Platform "${def.name}" declares reserved custom event "${eventName}"; skipping`,
+        {
+          "spectrum.event.name": eventName,
+          "spectrum.provider": def.name,
+        }
+      );
+      continue;
+    }
     const declared = customEvents[eventName];
     const fallbackProducer =
       typeof declared === "function" ? (declared as EventProducer) : undefined;

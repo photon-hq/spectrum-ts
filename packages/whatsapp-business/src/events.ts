@@ -22,6 +22,9 @@ const streamLog = createLogger("spectrum.whatsapp.stream");
  */
 export const DEFAULT_STATUS_BUFFER_LIMIT = 1024;
 
+/** Upper clamp for `bufferLimit` so an oversized value never throws RangeError. */
+export const MAX_STATUS_BUFFER_LIMIT = 65_536;
+
 /**
  * Outbound WhatsApp Business message status update (delivery/read/failure
  * webhook forwarded by the gateway), enriched with the business `phoneNumberId`
@@ -39,7 +42,7 @@ const ignoreError = () => undefined;
 
 const normalizeBufferLimit = (value: number | undefined): number =>
   value !== undefined && Number.isFinite(value)
-    ? Math.max(1, Math.floor(value))
+    ? Math.min(MAX_STATUS_BUFFER_LIMIT, Math.max(1, Math.floor(value)))
     : DEFAULT_STATUS_BUFFER_LIMIT;
 
 interface StatusQueueWaiter {
@@ -603,6 +606,55 @@ const createBackpressureMessageQueue = () => {
   return { close, end, enqueue, next };
 };
 
+const createLazyQueueStream = <T>(options: {
+  attach: () => void;
+  closeQueue: () => void;
+  detach: () => Promise<void>;
+  next: () => Promise<IteratorResult<T, undefined>>;
+}): ManagedStream<T> => {
+  let attached = false;
+  let closed = false;
+  let teardownPromise: Promise<void> | undefined;
+
+  const attachIfNeeded = (): void => {
+    if (attached || closed) {
+      return;
+    }
+    attached = true;
+    try {
+      options.attach();
+    } catch (error) {
+      attached = false;
+      throw error;
+    }
+  };
+
+  const teardown = (): Promise<void> => {
+    closed = true;
+    teardownPromise ??= (async () => {
+      options.closeQueue();
+      if (attached) {
+        await options.detach();
+      }
+    })();
+    return teardownPromise;
+  };
+
+  return {
+    close: teardown,
+    [Symbol.asyncIterator]: () => {
+      attachIfNeeded();
+      return {
+        next: () => options.next(),
+        return: async () => {
+          await teardown();
+          return { value: undefined, done: true };
+        },
+      };
+    },
+  };
+};
+
 export const subscribeLineMessages = (
   client: WhatsAppClient,
   mapInbound: (
@@ -612,9 +664,6 @@ export const subscribeLineMessages = (
 ): ManagedStream<WhatsAppMessage> => {
   const queue = createBackpressureMessageQueue();
   const hub = getLineHub(client);
-  let attached = false;
-  let closed = false;
-  let teardownPromise: Promise<void> | undefined;
 
   const listener: MessageListener = {
     onMessage: async (message) => {
@@ -644,43 +693,12 @@ export const subscribeLineMessages = (
     },
   };
 
-  const attachIfNeeded = (): void => {
-    if (attached || closed) {
-      return;
-    }
-    attached = true;
-    try {
-      hub.addMessageListener(listener);
-    } catch (error) {
-      attached = false;
-      throw error;
-    }
-  };
-
-  const teardown = (): Promise<void> => {
-    closed = true;
-    teardownPromise ??= (async () => {
-      queue.close();
-      if (attached) {
-        await hub.removeMessageListener(listener);
-      }
-    })();
-    return teardownPromise;
-  };
-
-  return {
-    close: teardown,
-    [Symbol.asyncIterator]: () => {
-      attachIfNeeded();
-      return {
-        next: () => queue.next(),
-        return: async () => {
-          await teardown();
-          return { value: undefined, done: true };
-        },
-      };
-    },
-  };
+  return createLazyQueueStream({
+    attach: () => hub.addMessageListener(listener),
+    closeQueue: () => queue.close(),
+    detach: () => hub.removeMessageListener(listener),
+    next: () => queue.next(),
+  });
 };
 
 const subscribeLineStatus = (
@@ -690,9 +708,6 @@ const subscribeLineStatus = (
   const queue = createBoundedStatusQueue(bufferLimit);
   const hub = getLineHub(client);
   let droppedCount = 0;
-  let attached = false;
-  let closed = false;
-  let teardownPromise: Promise<void> | undefined;
 
   const listener: StatusListener = {
     push: (update) => {
@@ -715,44 +730,12 @@ const subscribeLineStatus = (
     },
   };
 
-  // Lazily attach to the hub on first iteration (matching `subscribeLineMessages`).
-  const attachIfNeeded = (): void => {
-    if (attached || closed) {
-      return;
-    }
-    attached = true;
-    try {
-      hub.addStatusListener(listener);
-    } catch (error) {
-      attached = false;
-      throw error;
-    }
-  };
-
-  const teardown = (): Promise<void> => {
-    closed = true;
-    teardownPromise ??= (async () => {
-      queue.close();
-      if (attached) {
-        await hub.removeStatusListener(listener);
-      }
-    })();
-    return teardownPromise;
-  };
-
-  return {
-    close: teardown,
-    [Symbol.asyncIterator]: () => {
-      attachIfNeeded();
-      return {
-        next: () => queue.next(),
-        return: async () => {
-          await teardown();
-          return { value: undefined, done: true };
-        },
-      };
-    },
-  };
+  return createLazyQueueStream({
+    attach: () => hub.addStatusListener(listener),
+    closeQueue: () => queue.close(),
+    detach: () => hub.removeStatusListener(listener),
+    next: () => queue.next(),
+  });
 };
 
 export const status = (

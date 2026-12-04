@@ -178,9 +178,11 @@ interface BoundedQueue<T> {
   push(value: T): boolean;
 }
 
+const MAX_BROADCAST_BUFFER_LIMIT = 65_536;
+
 const createBoundedQueue = <T>(capacity: number): BoundedQueue<T> => {
   const limit = Number.isFinite(capacity)
-    ? Math.max(1, Math.floor(capacity))
+    ? Math.min(MAX_BROADCAST_BUFFER_LIMIT, Math.max(1, Math.floor(capacity)))
     : 1;
   const ring: (T | undefined)[] = new Array(limit);
   const waiters: QueueWaiter<T>[] = [];

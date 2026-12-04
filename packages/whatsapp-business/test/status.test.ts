@@ -512,6 +512,23 @@ describe("whatsapp status event stream", () => {
     await statusStream.close();
     expect(closeSpy).toHaveBeenCalledTimes(2);
   });
+
+  it("clamps oversized bufferLimit values cleanly without throwing RangeError", async () => {
+    const line = createControllableClient("phone-clamp");
+    const stream = status([line.client], { bufferLimit: 2 ** 32 });
+    const iter = stream[Symbol.asyncIterator]();
+
+    const pending = iter.next();
+    line.emit(
+      makeStatusEvent({ id: "wamid.CLAMP1", status: "sent", errors: [] })
+    );
+    expect((await pending).value).toMatchObject({
+      id: "wamid.CLAMP1",
+      phoneNumberId: "phone-clamp",
+    });
+
+    await stream.close();
+  });
 });
 
 describe("whatsappBusiness Spectrum integration — events.status", () => {

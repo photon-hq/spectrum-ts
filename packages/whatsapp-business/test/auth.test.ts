@@ -452,6 +452,221 @@ describe("whatsapp cloud auth stream renewal", () => {
     expect((await pendingNext).done).toBe(true);
   });
 
+  it("replays missed events via fetchMissed and dedupes overlapping cursors across token-refresh swaps", async () => {
+    const clients = await createCloudClients("project-1", "secret-1");
+
+    const makeControllableSource = (
+      events: {
+        cursor: string;
+        type: "status";
+        status: Record<string, unknown>;
+      }[]
+    ): AsyncIterable<unknown> => ({
+      async *[Symbol.asyncIterator]() {
+        for (const event of events) {
+          yield event;
+        }
+        await new Promise(() => undefined);
+      },
+    });
+
+    rawClients[0]?.events.subscribe.mockImplementationOnce(
+      () =>
+        new FakeTypedEventStream(
+          makeControllableSource([
+            {
+              cursor: "cursor-1",
+              type: "status",
+              status: { id: "wamid.1", status: "sent" },
+            },
+            {
+              cursor: "",
+              type: "status",
+              status: { id: "wamid.1", status: "delivered" },
+            },
+            {
+              cursor: "cursor-2",
+              type: "status",
+              status: { id: "wamid.1", status: "failed" },
+            },
+          ])
+        )
+    );
+
+    const eventStream = clients[0]?.events.subscribe({
+      cursor: "cursor-0",
+      stallTimeoutMs: 60_000,
+    });
+    if (!eventStream) {
+      throw new Error("expected a WhatsApp event stream");
+    }
+
+    const iterator = eventStream[Symbol.asyncIterator]();
+    expect((await iterator.next()).value).toMatchObject({ cursor: "cursor-1" });
+    expect((await iterator.next()).value).toMatchObject({ cursor: "" });
+    expect((await iterator.next()).value).toMatchObject({ cursor: "cursor-2" });
+
+    expect(rawClients[0]?.events.subscribe).toHaveBeenCalledWith({
+      cursor: "cursor-0",
+      stallTimeoutMs: 60_000,
+    });
+    expect(rawClients[0]?.events.fetchMissed).toHaveBeenCalledWith({
+      cursor: "cursor-0",
+    });
+
+    // When the token refreshes, the next client receives missed cursor-3 (in
+    // the swap gap) plus overlapping cursor-4 (present in both fetchMissed and
+    // the new live stream), followed by live cursor-5.
+    let livePullStartedBeforeFetchMissed = false;
+    let nextLivePullStarted = false;
+    const originalCreateClient = createClient.getMockImplementation();
+    if (!originalCreateClient) {
+      throw new Error("missing client constructor");
+    }
+    createClient.mockImplementationOnce((options) => {
+      const nextRaw = originalCreateClient(options);
+      nextRaw.events.fetchMissed.mockImplementationOnce(async () => {
+        livePullStartedBeforeFetchMissed = nextLivePullStarted;
+        return {
+          events: [
+            {
+              cursor: "cursor-3",
+              type: "status",
+              status: { id: "wamid.gap", status: "failed" },
+            },
+            {
+              cursor: "cursor-4",
+              type: "status",
+              status: { id: "wamid.overlap", status: "sent" },
+            },
+          ],
+        };
+      });
+      nextRaw.events.subscribe.mockImplementationOnce(
+        () =>
+          new FakeTypedEventStream({
+            async *[Symbol.asyncIterator]() {
+              nextLivePullStarted = true;
+              yield {
+                cursor: "cursor-4",
+                type: "status",
+                status: { id: "wamid.overlap", status: "sent" },
+              };
+              yield {
+                cursor: "cursor-5",
+                type: "status",
+                status: { id: "wamid.live", status: "delivered" },
+              };
+              await new Promise(() => undefined);
+            },
+          })
+      );
+      return nextRaw;
+    });
+
+    // Trigger token renewal + client swap.
+    await clients[0]?.messages.markRead("wamid.1");
+
+    expect((await iterator.next()).value).toMatchObject({
+      cursor: "cursor-3",
+      status: { id: "wamid.gap", status: "failed" },
+    });
+    expect((await iterator.next()).value).toMatchObject({
+      cursor: "cursor-4",
+      status: { id: "wamid.overlap", status: "sent" },
+    });
+    // cursor-4 from the live stream must be deduped; next event is cursor-5.
+    expect((await iterator.next()).value).toMatchObject({
+      cursor: "cursor-5",
+      status: { id: "wamid.live", status: "delivered" },
+    });
+
+    // Live subscription must have received its first `.next()` BEFORE
+    // `fetchMissed` ran so the gRPC stream is genuinely live-first.
+    expect(livePullStartedBeforeFetchMissed).toBe(true);
+
+    expect(rawClients[1]?.events.subscribe).toHaveBeenCalledWith({
+      cursor: "cursor-2",
+      stallTimeoutMs: 60_000,
+    });
+    expect(rawClients[1]?.events.fetchMissed).toHaveBeenCalledWith({
+      cursor: "cursor-2",
+    });
+
+    const pendingNext = iterator.next();
+    await eventStream.close();
+    await disposeCloudAuth(clients);
+    expect((await pendingNext).done).toBe(true);
+  });
+
+  it("replays missed events and falls back to live if fetchMissed fails after a stream error", async () => {
+    vi.useFakeTimers();
+    const clients = await createCloudClients("project-1", "secret-1");
+
+    let attempt = 0;
+    rawClients[0]?.events.subscribe.mockImplementation(() => {
+      attempt += 1;
+      if (attempt === 1) {
+        return new FakeTypedEventStream({
+          async *[Symbol.asyncIterator]() {
+            yield {
+              cursor: "cursor-err-1",
+              type: "status",
+              status: { id: "wamid.err", status: "sent" },
+            };
+            throw new Error("transient disconnect");
+          },
+        });
+      }
+      return new FakeTypedEventStream({
+        async *[Symbol.asyncIterator]() {
+          yield {
+            cursor: "cursor-err-2",
+            type: "status",
+            status: { id: "wamid.live-after-err", status: "failed" },
+          };
+          await new Promise(() => undefined);
+        },
+      });
+    });
+    rawClients[0]?.events.fetchMissed.mockRejectedValueOnce(
+      new Error("cursor expired")
+    );
+
+    const eventStream = clients[0]?.events.subscribe();
+    if (!eventStream) {
+      throw new Error("expected a WhatsApp event stream");
+    }
+    const iterator = eventStream[Symbol.asyncIterator]();
+    expect((await iterator.next()).value).toMatchObject({
+      cursor: "cursor-err-1",
+    });
+
+    const recoveredNext = iterator.next();
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect((await recoveredNext).value).toMatchObject({
+      cursor: "cursor-err-2",
+      status: { id: "wamid.live-after-err", status: "failed" },
+    });
+    expect(rawClients[0]?.events.subscribe).toHaveBeenCalledTimes(2);
+    expect(rawClients[0]?.events.subscribe).toHaveBeenNthCalledWith(
+      1,
+      undefined
+    );
+    expect(rawClients[0]?.events.subscribe).toHaveBeenNthCalledWith(2, {
+      cursor: "cursor-err-1",
+    });
+    expect(rawClients[0]?.events.fetchMissed).toHaveBeenCalledWith({
+      cursor: "cursor-err-1",
+    });
+
+    const pendingNext = iterator.next();
+    await eventStream.close();
+    await disposeCloudAuth(clients);
+    expect((await pendingNext).done).toBe(true);
+  });
+
   it("coalesces concurrent near-expiry refresh requests", async () => {
     let resolveRefresh:
       | ((value: FakeTokenResponse | PromiseLike<FakeTokenResponse>) => void)

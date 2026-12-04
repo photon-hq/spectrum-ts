@@ -134,6 +134,7 @@ export {
 export type { Store } from "./utils/store";
 export {
   type Broadcaster,
+  type BroadcastOptions,
   broadcast,
   type ManagedStream,
   mergeStreams,

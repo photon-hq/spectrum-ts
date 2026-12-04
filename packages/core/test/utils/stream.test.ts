@@ -4,8 +4,13 @@ import {
   settleSoon,
   withinMs,
 } from "@spectrum-ts/test-support/timing";
-import { describe, expect, it } from "vitest";
-import { type ManagedStream, mergeStreams, stream } from "@/utils/stream";
+import { describe, expect, it, vi } from "vitest";
+import {
+  broadcast,
+  type ManagedStream,
+  mergeStreams,
+  stream,
+} from "@/utils/stream";
 
 // Characterization tests for the semantics that make `mergeStreams` unsuitable
 // for a source set that changes at runtime. `createStreamGroup` deliberately
@@ -136,5 +141,60 @@ describe("mergeStreams", () => {
     a.fail(failure);
 
     await expect(iterator.next()).rejects.toThrow("boom");
+  });
+});
+
+describe("broadcast (bounded mode)", () => {
+  it("caps unread items per slow subscriber, invokes onDrop, and keeps fast siblings unblocked", async () => {
+    const src = controllable<number>();
+    const onDrop = vi.fn();
+    const broadcaster = broadcast(src.source, { maxBuffered: 3, onDrop });
+
+    const fast = broadcaster.subscribe()[Symbol.asyncIterator]();
+    const slow = broadcaster.subscribe()[Symbol.asyncIterator]();
+
+    // Prime both subscribers.
+    const fastFirst = fast.next();
+    const slowFirst = slow.next();
+    src.push(0);
+    expect((await fastFirst).value).toBe(0);
+    expect((await slowFirst).value).toBe(0);
+
+    // Push 10 items while fast drains all of them and slow is stalled.
+    const fastSeen: number[] = [];
+    for (let i = 1; i <= 10; i += 1) {
+      const nextFast = fast.next();
+      src.push(i);
+      fastSeen.push((await nextFast).value as number);
+    }
+    expect(fastSeen).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+    // Natural EOF drains only the 3 newest retained items for the slow consumer.
+    src.end();
+    const slowSeen: number[] = [];
+    for (;;) {
+      const next = await slow.next();
+      if (next.done) {
+        break;
+      }
+      slowSeen.push(next.value);
+    }
+    expect(slowSeen).toEqual([8, 9, 10]);
+    expect(onDrop).toHaveBeenCalledTimes(7);
+    expect(onDrop).toHaveBeenLastCalledWith(7);
+
+    await broadcaster.close();
+  });
+
+  it("unblocks parked bounded subscribers immediately on broadcaster.close()", async () => {
+    const src = controllable<string>();
+    const broadcaster = broadcast(src.source, { maxBuffered: 2 });
+    const iter = broadcaster.subscribe()[Symbol.asyncIterator]();
+
+    const parked = iter.next();
+    await flush();
+
+    await broadcaster.close();
+    expect((await parked).done).toBe(true);
   });
 });

@@ -32,8 +32,9 @@ export const setLineId = (
 };
 
 /**
- * Stable per-client key. Falls back to a generated id for directly-configured
- * clients, which are not built from a token payload and carry no line id.
+ * Stable per-client key. Both cloud and direct mode bind `phoneNumberId` via
+ * `setLineId`; falls back to a generated id only for clients created without
+ * one (e.g. unit-test fakes).
  */
 export const lineKey = (client: WhatsAppClient): string => {
   const existing = lineIds.get(client);

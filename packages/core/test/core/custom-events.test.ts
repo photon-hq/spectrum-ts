@@ -270,6 +270,10 @@ describe("custom platform events (lazy subscription, broadcast & teardown)", () 
       messages: () => stream<never>(() => undefined),
       events: {
         getMessage: () => stream<string>(() => undefined),
+        opaque: () =>
+          stream<unknown>((emit, end) => {
+            emit({ id: "opaque-1" }).then(() => end());
+          }),
         ping: () =>
           stream<string>((emit, end) => {
             emit("pong").then(() => end());
@@ -298,6 +302,21 @@ describe("custom platform events (lazy subscription, broadcast & teardown)", () 
       expect(wrapped).toEqual({
         platform: "colliding_event_platform",
         payload: "pong",
+      });
+    }
+
+    // `unknown` payload does not require a `payload` wrapper key at the type level.
+    const opaqueIter = app.opaque[Symbol.asyncIterator]();
+    const opaqueResult = await opaqueIter.next();
+    expect(opaqueResult.done).toBe(false);
+    if (!opaqueResult.done) {
+      const opaqueEvent: {
+        platform: "colliding_event_platform";
+        [key: string]: unknown;
+      } = opaqueResult.value;
+      expect(opaqueEvent).toEqual({
+        id: "opaque-1",
+        platform: "colliding_event_platform",
       });
     }
 

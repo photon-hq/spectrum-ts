@@ -605,13 +605,16 @@ interface ExtractCustomEventNames extends Fn {
 }
 
 // Matches `createCustomEventStream` at runtime: object payloads are spread
-// with `platform`; primitive / null payloads are wrapped under `payload`.
-type AnnotateCustomEvent<
-  TPayload,
-  TPlatform extends string,
-> = TPayload extends object
-  ? TPayload & { platform: TPlatform }
-  : { platform: TPlatform; payload: TPayload };
+// with `platform`; concrete primitive / null payloads are wrapped under
+// `payload`; an `unknown` payload may be either at runtime so `payload` is not
+// required.
+type AnnotateCustomEvent<TPayload, TPlatform extends string> = [
+  unknown,
+] extends [TPayload]
+  ? { platform: TPlatform; [key: string]: unknown }
+  : TPayload extends object
+    ? TPayload & { platform: TPlatform }
+    : { platform: TPlatform; payload: TPayload };
 
 interface ToCustomEventVariant<EventName extends string> extends Fn {
   return: this["arg0"] extends PlatformProviderConfig<infer Def>

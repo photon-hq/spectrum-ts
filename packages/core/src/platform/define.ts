@@ -3,7 +3,6 @@ import type z from "zod";
 import type { FusorClient, FusorMessages } from "../fusor/types";
 import type { Message } from "../types/message";
 import type { Space } from "../types/space";
-import type { ProjectData } from "../utils/cloud";
 import { envAwareConfig } from "../utils/env";
 import { UnsupportedError } from "../utils/errors";
 import { classifyIdentifier as classifySingle } from "../utils/identifier";
@@ -231,40 +230,7 @@ function createPlatformInstance<
     },
   };
 
-  // Add flat event properties for custom events. The core `messages` stream
-  // lives at the top level of the def — only the optional `events?` slot
-  // (custom platform events like presence, read receipts, etc.) is projected
-  // onto the instance here.
-  const eventProperties: Record<string, AsyncIterable<unknown>> = {};
   const customEvents = def.events ?? {};
-  for (const eventName of Object.keys(customEvents)) {
-    const declared = customEvents[eventName];
-    if (typeof declared === "function") {
-      // Regular platform: a producer driven by the long-lived client. Pass the
-      // full EventProducer context (incl. projectConfig) so an instance-level
-      // `platform.<event>` matches the top-level `spectrum.<event>` stream.
-      const producer = declared as (ctx: {
-        client: unknown;
-        config: unknown;
-        projectConfig: ProjectData | undefined;
-        store: Store;
-      }) => AsyncIterable<unknown>;
-      eventProperties[eventName] = producer({
-        client: runtime.client,
-        config: runtime.config,
-        projectConfig: runtime.projectConfig,
-        store: runtime.store,
-      });
-      continue;
-    }
-    // Fusor platform: the channel is a Zod schema; its data arrives via the
-    // `messages` handler returning `fusorEvent(eventName, data)`, buffered on a
-    // per-channel queue that the runtime exposes as a fanout subscription.
-    const fusorEvents = runtime.subscribeEvent?.(eventName);
-    if (fusorEvents) {
-      eventProperties[eventName] = fusorEvents;
-    }
-  }
 
   // Lazily subscribe to the platform's message broadcast on first read.
   // Cached so `for await (const x of im.messages)` twice doesn't double-subscribe.
@@ -299,16 +265,39 @@ function createPlatformInstance<
     })
   );
 
-  // Spread order: actions first, events last — an event stream cannot be
-  // silently shadowed by an action of the same name (the reserved-key check
-  // above already skips such actions, so this is belt-and-braces).
-  // Two-step cast: `messages` is wired via defineProperty above, so `base`
-  // doesn't structurally satisfy PlatformInstance at the type level.
-  return Object.assign(
-    base,
-    instanceActions,
-    eventProperties
-  ) as unknown as PlatformInstance<Def>;
+  // Assign actions first, then define custom event getters directly on `base`
+  // so `Object.assign` never invokes the getters eagerly and an action of the
+  // same name can never shadow a declared event stream.
+  Object.assign(base, instanceActions);
+
+  // Add lazy flat event properties for custom events, matching `messages`
+  // above: calling `platform(app)` must not start event subscriptions until a
+  // caller actually reads `platform.<event>`.
+  for (const eventName of Object.keys(customEvents)) {
+    const declared = customEvents[eventName];
+    const fallbackProducer =
+      typeof declared === "function" ? (declared as EventProducer) : undefined;
+    let eventIterable: AsyncIterable<unknown> | undefined;
+    Object.defineProperty(base, eventName, {
+      enumerable: true,
+      get() {
+        eventIterable ??=
+          runtime.subscribeEvent?.(eventName) ??
+          fallbackProducer?.({
+            client: runtime.client,
+            config: runtime.config,
+            projectConfig: runtime.projectConfig,
+            store: runtime.store,
+          });
+        return eventIterable;
+      },
+    });
+  }
+
+  // Two-step cast: `messages` and custom event properties are wired via
+  // defineProperty above, so `base` doesn't structurally satisfy
+  // PlatformInstance at the type level.
+  return base as unknown as PlatformInstance<Def>;
 }
 
 // `definePlatform` has two call shapes, expressed as overloads:
@@ -358,12 +347,11 @@ export function definePlatform<
       ? z.infer<_MessageSchema>
       : Record<never, never>
   >,
-  _Events extends
-    | (Record<
-        string,
-        EventProducer<unknown, _Client, z.infer<_ConfigSchema>>
-      > & { messages?: never })
-    | undefined = undefined,
+  _Events extends Record<
+    string,
+    // biome-ignore lint/suspicious/noExplicitAny: structural wildcard; `def.events` below supplies the typed EventProducer contextual signature
+    (ctx: any) => AsyncIterable<unknown>
+  > & { messages?: never } = Record<never, never>,
   _Static extends Record<string, unknown> = Record<never, never>,
   _SpaceActions extends Record<string, SpaceActionFn> = Record<never, never>,
   _MessageActions extends Record<string, MessageActionFn> = Record<
@@ -383,6 +371,13 @@ export function definePlatform<
         store: Store;
       }) => Promise<void>;
     };
+    events?: _Events & {
+      [K in keyof _Events]: EventProducer<
+        unknown,
+        _Client,
+        z.infer<_ConfigSchema>
+      >;
+    };
   } & Omit<
     PlatformDef<
       _Name,
@@ -400,7 +395,7 @@ export function definePlatform<
       _MessageActions,
       _Actions
     >,
-    "lifecycle" | "name"
+    "events" | "lifecycle" | "name"
   > & { static?: _Static }
 ): Platform<
   PlatformDef<

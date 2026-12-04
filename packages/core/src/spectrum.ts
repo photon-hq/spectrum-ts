@@ -27,6 +27,7 @@ import {
 import type {
   AnyPlatformDef,
   CustomEventStreams,
+  EventProducer,
   PlatformProviderConfig,
   PlatformRuntime,
   SpectrumLike,
@@ -69,6 +70,11 @@ const PHOTON_OTEL_ENDPOINT = "https://otlp.photon.codes";
 // (uncancellable) provider is rescued by destroyClient (Phase 3), and the
 // residual stream close is awaited at the very end — so stop() never hangs.
 const STREAM_CLOSE_TIMEOUT_MS = 5000;
+
+// Cap unread custom events buffered per broadcast subscriber so a stalled
+// `platform.<event>` or `app.<event>` consumer cannot grow memory without
+// bound or stall faster siblings.
+const EVENT_BROADCAST_BUFFER_LIMIT = 1024;
 
 const lifecycleLog = createLogger("spectrum.lifecycle");
 
@@ -557,17 +563,24 @@ export async function Spectrum<
     return broadcaster;
   };
 
-  // Broadcast a fusor platform's per-channel event queue so both the
+  // Broadcast a platform's custom event channel (either a fusor per-channel
+  // queue or a regular platform's `events[channel]` producer) so both the
   // spectrum-level `spectrum.<channel>` stream and the instance-level
-  // `platform.<channel>` property can consume it independently. Returns
-  // undefined when the platform declared no such channel (every regular
-  // platform), so callers fall back to the producer path.
+  // `platform.<channel>` property share one lazy subscription and tear down
+  // cleanly on `stop()`. Returns undefined when the platform declares no such
+  // channel.
   const getOrCreateEventBroadcast = (
-    platform: string,
+    state: {
+      client: unknown;
+      config: unknown;
+      definition: AnyPlatformDef;
+      store: Store;
+    },
     channel: string
   ): Broadcaster<unknown> | undefined => {
-    const queue = fusorEventSources.get(platform)?.get(channel);
-    if (!queue) {
+    const platform = state.definition.name;
+    const declared = state.definition.events?.[channel];
+    if (declared === undefined) {
       return;
     }
     if (stopped) {
@@ -575,10 +588,43 @@ export async function Spectrum<
         `Spectrum instance has been stopped; cannot subscribe to "${platform}" event "${channel}"`
       );
     }
-    const key = `${platform} ${channel}`;
+    const queue = fusorEventSources.get(platform)?.get(channel);
+    const producer = typeof declared === "function" ? declared : undefined;
+    if (!(queue || producer)) {
+      return;
+    }
+    const key = `${platform}\u0000${channel}`;
     let broadcaster = eventBroadcasters.get(key);
     if (!broadcaster) {
-      broadcaster = broadcast(adaptIterable(queue.iterable));
+      const source = queue
+        ? adaptIterable(queue.iterable)
+        : adaptIterable(
+            (producer as EventProducer)({
+              client: state.client,
+              config: state.config,
+              projectConfig,
+              store: state.store,
+            })
+          );
+      broadcaster = broadcast(source, {
+        maxBuffered: EVENT_BROADCAST_BUFFER_LIMIT,
+        onDrop: (droppedCount) => {
+          if (
+            droppedCount === 1 ||
+            droppedCount % EVENT_BROADCAST_BUFFER_LIMIT === 0
+          ) {
+            lifecycleLog.warn(
+              "custom event subscriber buffer full; dropping oldest event",
+              {
+                "spectrum.event.buffer_limit": EVENT_BROADCAST_BUFFER_LIMIT,
+                "spectrum.event.dropped_count": droppedCount,
+                "spectrum.event.name": channel,
+                "spectrum.provider": platform,
+              }
+            );
+          }
+        },
+      });
       eventBroadcasters.set(key, broadcaster);
     }
     return broadcaster;
@@ -625,7 +671,7 @@ export async function Spectrum<
           subscribeMessages: () =>
             getOrCreateMessageBroadcast(state).subscribe(),
           subscribeEvent: (channel: string) =>
-            getOrCreateEventBroadcast(def.name, channel)?.subscribe(),
+            getOrCreateEventBroadcast(state, channel)?.subscribe(),
         });
         signal?.throwIfAborted();
       }
@@ -797,29 +843,15 @@ export async function Spectrum<
     stream<unknown>((emit, end) => {
       const providerStreams: ManagedStream<unknown>[] = [];
       for (const state of platformStates.values()) {
-        const { client, config, definition, store } = state;
+        const { definition } = state;
 
-        // Resolve this platform's raw source for `eventName`: a fusor platform's
-        // per-channel fanout (declared as a schema, fed by `fusorEvent(...)`) or
-        // a regular platform's producer. Skip platforms that have neither.
-        let source: AsyncIterable<unknown> | undefined =
-          state.subscribeEvent?.(eventName);
-        if (!source) {
-          const producer = definition.events?.[eventName];
-          if (typeof producer !== "function") {
-            continue;
-          }
-          source = (
-            producer as (ctx: {
-              client: unknown;
-              config: unknown;
-              projectConfig: ProjectData | undefined;
-              store: Store;
-            }) => AsyncIterable<unknown>
-          )({ client, config, projectConfig, store });
+        // Resolve this platform's raw source for `eventName` via the shared
+        // per-(platform, channel) broadcaster (handles both fusor queues and
+        // regular platform producers). Skip platforms that declare neither.
+        const providerEvents = state.subscribeEvent?.(eventName);
+        if (!providerEvents) {
+          continue;
         }
-
-        const providerEvents = source;
         providerStreams.push(
           adaptIterable<unknown, unknown>(
             providerEvents,

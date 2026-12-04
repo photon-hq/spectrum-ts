@@ -16,14 +16,14 @@ const fakeAudioClient = (media: {
     timestamp: new Date("2026-07-17T00:00:00.000Z"),
     content: { type: "audio", media },
   };
-  const filtered = {
+  const stream = {
     async *[Symbol.asyncIterator]() {
       yield { type: "message", message: inbound };
     },
     close: async () => undefined,
   };
   return {
-    events: { subscribe: () => ({ filter: () => filtered }) },
+    events: { subscribe: () => stream },
   } as unknown as WhatsAppClient;
 };
 

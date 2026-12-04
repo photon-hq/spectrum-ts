@@ -18,7 +18,6 @@ import {
   type ContactOrg as SpectrumContactOrg,
   type ContactPhone as SpectrumContactPhone,
   type Message as SpectrumMessage,
-  stream,
   UnsupportedError,
 } from "@spectrum-ts/core";
 import {
@@ -33,7 +32,6 @@ import {
   asUnsend,
   asVoice,
   createLogger,
-  createStreamGroup,
   errorAttrs,
   type ProviderMessageRecord,
   tracedFetch,
@@ -41,7 +39,7 @@ import {
 import { extension as mimeExtension } from "mime-types";
 import { isWhatsAppTemplate, type WhatsAppTemplate } from "./content/template";
 import { WhatsAppPartialSendError } from "./errors/partial-send";
-import { addLineObserver, lineKey } from "./lines";
+import { createLineGroupStream, subscribeLineMessages } from "./events";
 import { pollOptionId, pollToInteractive } from "./poll";
 import type { WhatsAppClients, WhatsAppMessage } from "./types";
 
@@ -654,98 +652,12 @@ const contactToWa = (contact: Contact): ContactCardInput => {
   return card;
 };
 
-const streamLog = createLogger("spectrum.whatsapp.stream");
-
-const clientStream = (
-  client: WhatsAppClient
-): ManagedStream<WhatsAppMessage> => {
-  const eventStream = client.events
-    .subscribe({
-      // The client heals disconnects AND silently stalled streams on its own
-      // (its stallTimeoutMs converts missed heartbeats into a reconnect with
-      // cursor gap-fill). That recovery is invisible from out here, so
-      // surface each attempt for operators — without this a stalled stream
-      // heals with zero log evidence and a flapping upstream is
-      // indistinguishable from a healthy one.
-      reconnect: {
-        onReconnect: (attempt) => {
-          streamLog.warn("whatsapp live stream reconnecting", {
-            "spectrum.whatsapp.reconnect_attempt": attempt,
-          });
-        },
-      },
-    })
-    .filter(
-      (e): e is Extract<typeof e, { type: "message" }> => e.type === "message"
-    );
-
-  return stream<WhatsAppMessage>((emit, end) => {
-    const pump = (async () => {
-      try {
-        for await (const event of eventStream) {
-          // One unmappable event must not kill the live stream: a mapping
-          // throw here ends the merged stream for the whole project, and
-          // nothing downstream restarts it. Skip the event and keep pumping.
-          let mapped: WhatsAppMessage[];
-          try {
-            mapped = toMessages(client, event.message);
-          } catch (error) {
-            streamLog.warn(
-              "skipping unmappable whatsapp message event",
-              {
-                "spectrum.whatsapp.message_id": event.message.id,
-                ...errorAttrs(error),
-              },
-              error instanceof Error ? error : undefined
-            );
-            continue;
-          }
-          for (const m of mapped) {
-            await emit(m);
-          }
-        }
-        end();
-      } catch (e) {
-        end(e);
-      }
-    })();
-    return async () => {
-      await eventStream.close();
-      await pump;
-    };
-  });
-};
-
-// A group rather than `mergeStreams`, because the line set changes underneath
-// us: the cloud token refresh reconciles newly provisioned and deprovisioned
-// lines into the same array, and those have to reach a running stream.
 export const messages = (
   clients: WhatsAppClients
-): ManagedStream<WhatsAppMessage> => {
-  const group = createStreamGroup<WhatsAppMessage>({
-    label: "whatsapp.messages",
-  });
-  for (const client of clients) {
-    group.add(lineKey(client), () => clientStream(client));
-  }
-
-  const disposeObserver = addLineObserver(clients, {
-    attach: (client) => {
-      group.add(lineKey(client), () => clientStream(client));
-    },
-    detach: (client) => group.remove(lineKey(client)).then(() => undefined),
-  });
-
-  // Drop the observer when the stream closes: it holds this group, and a later
-  // reconcile must not keep calling into a group that can no longer emit.
-  const closeGroup = group.close.bind(group);
-  return Object.assign(group, {
-    close: async (): Promise<void> => {
-      disposeObserver();
-      await closeGroup();
-    },
-  });
-};
+): ManagedStream<WhatsAppMessage> =>
+  createLineGroupStream(clients, "whatsapp.messages", (client) =>
+    subscribeLineMessages(client, toMessages)
+  );
 
 // Meta caps media captions at 1024 characters (image/video/document docs).
 const MAX_CAPTION_LENGTH = 1024;

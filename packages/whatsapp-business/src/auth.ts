@@ -320,9 +320,11 @@ const buildClientProxy = (
 interface ResubscribeContext {
   emit: (event: WhatsAppEvent) => Promise<void>;
   getCurrent: () => WhatsAppClient;
+  getCursor: () => string | undefined;
   isClosed: () => boolean;
   options?: SubscribeOptions;
   setActive: (stream: TypedEventStream<WhatsAppEvent> | undefined) => void;
+  setCursor: (cursor: string) => void;
   swapVersion: () => number;
   waitForSwap: (version: number) => Promise<void>;
 }
@@ -349,35 +351,182 @@ const returnIterator = (iterator: AsyncIterator<WhatsAppEvent>): void => {
   iterator.return?.(undefined).catch(ignoreCleanupError);
 };
 
+const subscribeOptionsFor = (
+  ctx: ResubscribeContext
+): SubscribeOptions | undefined => {
+  const cursor = ctx.getCursor();
+  return cursor === undefined ? ctx.options : { ...ctx.options, cursor };
+};
+
+type CatchUpResult =
+  | { type: "ok"; seenCursors: Set<string> }
+  | { type: "swap" };
+
+const emitWithCursor = async (
+  ctx: ResubscribeContext,
+  event: WhatsAppEvent
+): Promise<void> => {
+  await ctx.emit(event);
+  if (typeof event.cursor === "string" && event.cursor.length > 0) {
+    ctx.setCursor(event.cursor);
+  }
+};
+
+const fetchMissedOrSwap = async (
+  ctx: ResubscribeContext,
+  client: WhatsAppClient,
+  cursor: string,
+  swapVersion: number
+): Promise<
+  | { type: "events"; events: readonly WhatsAppEvent[] }
+  | { type: "error"; error: unknown }
+  | { type: "swap" }
+> => {
+  if (ctx.isClosed() || ctx.swapVersion() !== swapVersion) {
+    return { type: "swap" };
+  }
+  const missedPromise = Promise.resolve()
+    .then(() => client.events.fetchMissed({ cursor }))
+    .then(
+      (result) => ({ type: "events" as const, events: result.events }),
+      (error: unknown) => ({ type: "error" as const, error })
+    );
+  return await Promise.race([
+    missedPromise,
+    ctx.waitForSwap(swapVersion).then(() => ({ type: "swap" as const })),
+  ]);
+};
+
+// `@photon-ai/whatsapp-business`'s `events.subscribe({ cursor })` skips
+// `gapFill` on its first connect (`isFirstConnect === true`), so opening a
+// fresh subscription after a token-refresh swap or error reconnect will NOT
+// replay events that arrived during the swap window unless we explicitly call
+// `fetchMissed` after opening the live stream. Opening live first and deduping
+// overlapping cursors avoids both gaps and duplicates.
+const catchUpMissed = async (
+  ctx: ResubscribeContext,
+  client: WhatsAppClient,
+  cursor: string | undefined,
+  swapVersion: number
+): Promise<CatchUpResult> => {
+  const seenCursors = new Set<string>();
+  if (cursor === undefined) {
+    return { type: "ok", seenCursors };
+  }
+  const fetched = await fetchMissedOrSwap(ctx, client, cursor, swapVersion);
+  if (fetched.type === "swap") {
+    return { type: "swap" };
+  }
+  if (fetched.type === "error") {
+    streamLog.warn(
+      "whatsapp missed-event catch-up failed; resuming live stream",
+      errorAttrs(fetched.error),
+      fetched.error
+    );
+    return { type: "ok", seenCursors };
+  }
+  for (const event of fetched.events) {
+    if (ctx.isClosed() || ctx.swapVersion() !== swapVersion) {
+      return { type: "swap" };
+    }
+    await emitWithCursor(ctx, event);
+    if (typeof event.cursor === "string" && event.cursor.length > 0) {
+      seenCursors.add(event.cursor);
+    }
+  }
+  return { type: "ok", seenCursors };
+};
+
+const nextLiveResult = (
+  ctx: ResubscribeContext,
+  nextPromise: Promise<NextResult>,
+  swapVersion: number
+): Promise<NextResult | { type: "swap" }> =>
+  ctx.swapVersion() === swapVersion
+    ? Promise.race([
+        nextPromise,
+        ctx.waitForSwap(swapVersion).then(() => ({ type: "swap" as const })),
+      ])
+    : Promise.resolve({ type: "swap" as const });
+
+const closeAndSwapResult = (
+  ctx: ResubscribeContext,
+  sub: TypedEventStream<WhatsAppEvent>,
+  iterator: AsyncIterator<WhatsAppEvent>
+): PumpResult => {
+  closeStream(sub);
+  returnIterator(iterator);
+  return ctx.isClosed() ? "closed" : "swap";
+};
+
+const isDuplicateCursor = (
+  seenCursors: Set<string>,
+  event: WhatsAppEvent
+): boolean =>
+  typeof event.cursor === "string" &&
+  event.cursor.length > 0 &&
+  seenCursors.delete(event.cursor);
+
+const pumpLiveLoop = async (
+  ctx: ResubscribeContext,
+  sub: TypedEventStream<WhatsAppEvent>,
+  iterator: AsyncIterator<WhatsAppEvent>,
+  swapVersion: number,
+  seenCursors: Set<string>,
+  firstLive: Promise<NextResult>
+): Promise<PumpResult> => {
+  let pendingLive: Promise<NextResult> | undefined = firstLive;
+  while (!ctx.isClosed()) {
+    const nextPromise = pendingLive ?? settleNext(iterator.next());
+    pendingLive = undefined;
+    const result = await nextLiveResult(ctx, nextPromise, swapVersion);
+
+    if (result.type === "swap") {
+      return closeAndSwapResult(ctx, sub, iterator);
+    }
+
+    if (result.type === "error") {
+      throw result.error;
+    }
+
+    if (result.result.done) {
+      closeStream(sub);
+      return ctx.isClosed() ? "closed" : "ended";
+    }
+
+    if (isDuplicateCursor(seenCursors, result.result.value)) {
+      continue;
+    }
+    await emitWithCursor(ctx, result.result.value);
+  }
+  return "closed";
+};
+
 const pumpOnce = async (ctx: ResubscribeContext): Promise<PumpResult> => {
-  const sub = ctx.getCurrent().events.subscribe(ctx.options);
+  const client = ctx.getCurrent();
+  const resumeCursor = ctx.getCursor();
+  const sub = client.events.subscribe(subscribeOptionsFor(ctx));
   const iterator = sub[Symbol.asyncIterator]();
   const swapVersion = ctx.swapVersion();
   ctx.setActive(sub);
   try {
-    while (!ctx.isClosed()) {
-      const result = await Promise.race([
-        settleNext(iterator.next()),
-        ctx.waitForSwap(swapVersion).then(() => ({ type: "swap" as const })),
-      ]);
-
-      if (result.type === "swap") {
-        closeStream(sub);
-        returnIterator(iterator);
-        return ctx.isClosed() ? "closed" : "swap";
-      }
-
-      if (result.type === "error") {
-        throw result.error;
-      }
-
-      if (result.result.done) {
-        return ctx.isClosed() ? "closed" : "ended";
-      }
-
-      await ctx.emit(result.result.value);
+    // Prime the first `iterator.next()` BEFORE `fetchMissed` so the underlying
+    // async-generator gRPC subscription (`subscribeEvents({})`) actually starts
+    // before the catch-up query runs — eliminating any gap between catch-up and
+    // live streaming. `settleNext` absorbs rejections if swap/close aborts first.
+    const firstLive = settleNext(iterator.next());
+    const catchUp = await catchUpMissed(ctx, client, resumeCursor, swapVersion);
+    if (catchUp.type === "swap") {
+      return closeAndSwapResult(ctx, sub, iterator);
     }
-    return "closed";
+    return await pumpLiveLoop(
+      ctx,
+      sub,
+      iterator,
+      swapVersion,
+      catchUp.seenCursors,
+      firstLive
+    );
   } catch (error) {
     closeStream(sub);
     returnIterator(iterator);
@@ -396,14 +545,16 @@ const pumpOnce = async (ctx: ResubscribeContext): Promise<PumpResult> => {
 };
 
 // Returns a TypedEventStream that stays open across client swaps: on swap we
-// close the underlying subscription and the worker loop re-subscribes against
-// `state.current`.
+// close the underlying subscription, open a fresh live subscription on
+// `state.current`, replay missed events via `fetchMissed` from the latest seen
+// cursor, and dedupe any overlapping live events by cursor.
 const resubscribableStream = (
   state: LineState,
   options?: SubscribeOptions
 ): TypedEventStream<WhatsAppEvent> => {
   let closed = false;
   let active: TypedEventStream<WhatsAppEvent> | undefined;
+  let lastCursor = options?.cursor;
   let swapVersion = 0;
   let wakeSwap: (() => void) | undefined;
 
@@ -422,10 +573,14 @@ const resubscribableStream = (
     const ctx: ResubscribeContext = {
       emit,
       getCurrent: () => state.current,
+      getCursor: () => lastCursor,
       isClosed: () => closed,
       options,
       setActive: (s) => {
         active = s;
+      },
+      setCursor: (cursor) => {
+        lastCursor = cursor;
       },
       swapVersion: () => swapVersion,
       waitForSwap: (version) => {

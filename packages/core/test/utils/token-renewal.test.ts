@@ -6,7 +6,10 @@ describe("createTokenRenewal", () => {
     vi.useRealTimers();
   });
 
-  it("renews at 80% of the TTL and reschedules from the refreshed TTL", async () => {
+  it.each([
+    "test",
+    "imessage",
+  ])("renews %s at 80% of each returned TTL", async (name) => {
     vi.useFakeTimers();
     let expiresInSeconds = 10;
     const refresh = vi.fn(async () => {
@@ -14,7 +17,7 @@ describe("createTokenRenewal", () => {
     });
     const renewal = createTokenRenewal({
       expiresInSeconds: () => expiresInSeconds,
-      name: "test",
+      name,
       refresh,
     });
 

@@ -1,4 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 
 interface FakeDedicatedTokenData {
   auth: Record<string, string>;
@@ -117,6 +125,33 @@ describe("imessage cloud auth", () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllEnvs();
+  });
+
+  it("spreads clients' scheduled renewals and picks a new time after each refresh", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const calls: [string, number][] = [];
+    issueImessageTokens.mockImplementation((projectId) => {
+      calls.push([projectId, Date.now()]);
+      return Promise.resolve({ ...initialTokenData, expiresIn: 900 });
+    });
+
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    onTestFinished(() => random.mockRestore());
+    const early = await createCloudClients("early", "secret-1");
+    onTestFinished(() => disposeCloudAuth(early));
+    random.mockReturnValue(1 - Number.EPSILON);
+    const late = await createCloudClients("late", "secret-2");
+    onTestFinished(() => disposeCloudAuth(late));
+
+    await vi.advanceTimersByTimeAsync(1_440_000);
+    expect(calls).toEqual([
+      ["early", 0],
+      ["late", 0],
+      ["early", 675_000],
+      ["late", 765_000],
+      ["early", 1_440_000],
+    ]);
   });
 
   it("cleans up earlier explicit clients when a later constructor fails", async () => {

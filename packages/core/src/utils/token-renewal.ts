@@ -1,4 +1,4 @@
-import { createLogger } from "@photon-ai/otel";
+import { createLogger, type PhotonLogger } from "@photon-ai/otel";
 import { errorAttrs } from "./telemetry";
 
 const RENEWAL_RATIO = 0.8;
@@ -19,11 +19,12 @@ export interface TokenRenewalOptions {
   refresh(signal: AbortSignal): Promise<void>;
 }
 
-export const createTokenRenewal = (
+export const createTokenRenewalWithRatio = (
+  nextRenewalRatio: () => number,
+  log: PhotonLogger,
   options: TokenRenewalOptions
 ): TokenRenewal => {
   const telemetryPrefix = `spectrum.${options.name}.auth`;
-  const log = createLogger(telemetryPrefix);
   const lifetime = new AbortController();
   let disposed = false;
   let refreshFailures = 0;
@@ -100,7 +101,10 @@ export const createTokenRenewal = (
     }
     clearRenewalTimer();
     const ttlMs = options.expiresInSeconds() * 1000;
-    const renewInMs = Math.max(ttlMs * RENEWAL_RATIO, MIN_RENEWAL_DELAY_MS);
+    const renewInMs = Math.max(
+      ttlMs * nextRenewalRatio(),
+      MIN_RENEWAL_DELAY_MS
+    );
     renewalTimer = setTimeout(runScheduledRefresh, renewInMs);
     renewalTimer?.unref?.();
   };
@@ -129,3 +133,12 @@ export const createTokenRenewal = (
     },
   };
 };
+
+export const createTokenRenewal = (
+  options: TokenRenewalOptions
+): TokenRenewal =>
+  createTokenRenewalWithRatio(
+    () => RENEWAL_RATIO,
+    createLogger(`spectrum.${options.name}.auth`),
+    options
+  );

@@ -4,11 +4,8 @@ import {
   type DedicatedTokenData,
   type SharedTokenData,
 } from "@spectrum-ts/core";
-import {
-  createLogger,
-  createTokenRenewal,
-  errorAttrs,
-} from "@spectrum-ts/core/authoring";
+import { createLogger, errorAttrs } from "@spectrum-ts/core/authoring";
+import { createTokenRenewalWithRatio } from "../../core/src/utils/token-renewal";
 import {
   clearLineObservers,
   notifyLineAttached,
@@ -21,6 +18,11 @@ import { type RemoteClient, SHARED_PHONE } from "./types";
 // cloud token endpoint — well below any token TTL, just enough to coalesce the
 // message + poll streams asking at nearly the same instant.
 const FORCE_REFRESH_MIN_INTERVAL_MS = 5000;
+
+const MIN_RENEWAL_RATIO = 0.75;
+const MAX_RENEWAL_RATIO = 0.85;
+const nextRenewalRatio = () =>
+  MIN_RENEWAL_RATIO + Math.random() * (MAX_RENEWAL_RATIO - MIN_RENEWAL_RATIO);
 
 const authLog = createLogger("spectrum.imessage.auth");
 
@@ -186,7 +188,7 @@ export async function createCloudClients(
     }
   };
 
-  const renewal = createTokenRenewal({
+  const renewal = createTokenRenewalWithRatio(nextRenewalRatio, authLog, {
     expiresInSeconds: () => tokenData.expiresIn,
     name: "imessage",
     refresh: async (refreshSignal) => {

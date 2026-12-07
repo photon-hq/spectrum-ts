@@ -6,6 +6,7 @@ import {
   configSchema,
   isCloudConfig,
   spaceSchema,
+  userSchema,
   type WhatsAppClients,
 } from "./types";
 
@@ -59,6 +60,7 @@ export const whatsappBusiness = definePlatform(PLATFORM_ID, {
   },
 
   user: {
+    schema: userSchema,
     resolve: async ({ input }) => ({ id: input.userID }),
   },
 

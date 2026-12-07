@@ -20,6 +20,19 @@ await space.send("Thanks for reaching out.");
 
 Passing more than one user to `space.create()` throws.
 
+## Users without a phone number
+
+A user with a WhatsApp username may not share their phone number with your business. Meta then leaves the number out and identifies them only by a business-scoped user ID, such as `US.13491208655302741918`. For these users, `message.sender.id` and `space.id` are the business-scoped user ID, and replying on the space reaches them as usual. To message one later, resolve them by that ID:
+
+```ts
+const customer = await wa.user("US.13491208655302741918");
+const space = await wa.space.create(customer);
+
+await space.send("Your account is linked.");
+```
+
+Whenever Meta sends a business-scoped user ID, it is also on `message.sender.businessScopedUserId`, including for users whose phone number you have. Key users on it to recognize someone who first wrote without a phone number and later writes with one.
+
 ## Typing indicators
 
 `space.startTyping()` and `space.responding(fn)` show WhatsApp's typing bubble:

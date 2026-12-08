@@ -106,7 +106,10 @@ const attachmentMetadataSchema = z
     isSticker: z.boolean(),
     mimeType: z.string(),
     originalGuid: z.string().optional(),
-    totalBytes: z.number().nonnegative(),
+    // Apple can report a negative byte count (e.g. -1) when an attachment's
+    // size is unavailable; keep the native value here while cross-provider
+    // Attachment/Voice content omits `size`.
+    totalBytes: z.number(),
     transferState: z.enum([
       "pending",
       "transferring",

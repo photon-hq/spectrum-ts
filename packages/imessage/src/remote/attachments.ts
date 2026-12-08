@@ -80,6 +80,21 @@ export const downloadPrimaryAttachment = async (
 };
 
 /**
+ * Map Apple's `totalBytes` to Spectrum's optional non-negative integer `size`.
+ * Apple can report a negative value (e.g. `-1`) when an attachment's byte count
+ * is unavailable; omitting `size` keeps the message deliverable instead of
+ * failing `asAttachment` / `asVoice` validation.
+ */
+export const toAttachmentSize = (
+  totalBytes: number | undefined
+): number | undefined =>
+  totalBytes !== undefined &&
+  Number.isSafeInteger(totalBytes) &&
+  totalBytes >= 0
+    ? totalBytes
+    : undefined;
+
+/**
  * Fetch an attachment by GUID and wrap it as a spectrum `Attachment`. The
  * returned object is lazy: `.read()` triggers a Buffer download, `.stream()`
  * opens a fresh byte stream. Calling both issues two independent gRPC
@@ -104,7 +119,7 @@ export const getRemoteAttachment = async (
     id: info.guid,
     name: info.fileName,
     mimeType: normalizeAppleAttachmentMimeType(info),
-    size: info.totalBytes,
+    size: toAttachmentSize(info.totalBytes),
     read: () => downloadPrimaryAttachment(client, info.guid),
     stream: async () => downloadPrimaryAttachmentStream(client, info.guid),
   });

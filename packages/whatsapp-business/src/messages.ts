@@ -45,6 +45,8 @@ import { addLineObserver, lineKey } from "./lines";
 import { pollOptionId, pollToInteractive } from "./poll";
 import type { WhatsAppClients, WhatsAppMessage } from "./types";
 
+const streamLog = createLogger("spectrum.whatsapp.stream");
+
 // v1 routes outbound traffic to the first line. When multi-line send becomes a
 // requirement, extend spaceSchema with an optional `line` (phoneNumberId) and
 // pick the matching client here.
@@ -691,8 +693,6 @@ const contactToWa = (contact: Contact): ContactCardInput => {
   };
   return card;
 };
-
-const streamLog = createLogger("spectrum.whatsapp.stream");
 
 const clientStream = (
   client: WhatsAppClient

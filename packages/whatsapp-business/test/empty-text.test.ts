@@ -54,14 +54,15 @@ describe("whatsapp inbound empty text", () => {
         fakeClient([
           textEvent("wamid.EMPTY1", "", { context: { forwarded: true } }),
           textEvent("wamid.EMPTY2", ""),
+          textEvent("wamid.SPACES1", "   "),
           textEvent("wamid.OK1", "still here"),
         ]),
       ])
     );
 
-    expect(received).toHaveLength(1);
-    expect(received[0]?.id).toBe("wamid.OK1");
-    expect(received[0]?.content).toMatchObject({
+    expect(received.map((m) => m.id)).toEqual(["wamid.SPACES1", "wamid.OK1"]);
+    expect(received[0]?.content).toMatchObject({ type: "text", text: "   " });
+    expect(received[1]?.content).toMatchObject({
       type: "text",
       text: "still here",
     });

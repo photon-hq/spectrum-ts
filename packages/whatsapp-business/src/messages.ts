@@ -388,6 +388,15 @@ const toMessages = (
   client: WhatsAppClient,
   msg: InboundMessage
 ): WhatsAppMessage[] => {
+  // A text message can arrive with an empty body. There is nothing to
+  // deliver, and asText rejects "", so skip it here instead of letting it
+  // trip the unmappable-event guard in clientStream.
+  if (msg.content.type === "text" && !msg.content.body) {
+    streamLog.info("skipping empty whatsapp text message", {
+      "spectrum.whatsapp.message_id": msg.id,
+    });
+    return [];
+  }
   const sender = senderOf(msg);
   const base = {
     sender,

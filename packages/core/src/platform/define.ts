@@ -45,9 +45,14 @@ const RESERVED_SPECTRUM_EVENT_KEYS = [
   "webhook",
   "messages",
   "config",
+  "then",
   "__internal",
   "__providers",
 ] as const satisfies readonly ReservedSpectrumEventNames[];
+
+export const RESERVED_SPECTRUM_EVENT_KEY_SET: ReadonlySet<string> = new Set(
+  RESERVED_SPECTRUM_EVENT_KEYS
+);
 
 // Compile-time guarantee that `RESERVED_SPECTRUM_EVENT_KEYS` stays in lockstep
 // with `ReservedSpectrumEventNames` in `types.ts`.

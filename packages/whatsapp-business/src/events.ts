@@ -69,7 +69,11 @@ export interface WhatsAppStatusUpdate {
   /** Business phone number ID that owns the sending line (distinguishes lines in multi-line cloud setups). */
   readonly phoneNumberId: string;
   readonly pricing?: WhatsAppStatusPricing;
-  /** Recipient phone number in digits-only format (no leading `+`). */
+  /**
+   * Recipient phone number in digits-only format (no leading `+`) when
+   * provided by Meta, or `""` when Meta omits the phone number (for example
+   * business-scoped users). Prefer `id` for correlating with `space.send()`.
+   */
   readonly recipientId: string;
   readonly status: WhatsAppMessageStatus;
   readonly timestamp: Date;

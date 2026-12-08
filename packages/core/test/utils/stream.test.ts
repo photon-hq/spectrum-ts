@@ -419,4 +419,134 @@ describe("broadcast (0 <-> 1 reference-counted factory mode)", () => {
     const iter2 = broadcaster.subscribe()[Symbol.asyncIterator]();
     expect((await iter2.next()).done).toBe(true);
   });
+
+  it("finishes fast unbounded subscribers at EOF independently of a stalled peer", async () => {
+    const src = controllable<string>();
+    const broadcaster = broadcast(src.source);
+    const fast = broadcaster.subscribe()[Symbol.asyncIterator]();
+    const slow = broadcaster.subscribe()[Symbol.asyncIterator]();
+
+    const f1 = fast.next();
+    const s1 = slow.next();
+    src.push("v1");
+    expect((await f1).value).toBe("v1");
+    expect((await s1).value).toBe("v1");
+
+    // Push final item and end: fast pulls v2 + EOF while slow stays paused.
+    src.push("v2");
+    src.end();
+
+    expect((await fast.next()).value).toBe("v2");
+    expect(await withinMs(fast.next(), 500)).toBe("resolved");
+    expect((await fast.next()).done).toBe(true);
+
+    // Slow subscriber still drains v2 then sees EOF when it resumes.
+    expect((await slow.next()).value).toBe("v2");
+    expect((await slow.next()).done).toBe(true);
+    await broadcaster.close();
+  });
+
+  it("delivers queued unbounded items before reporting an upstream error", async () => {
+    const src = controllable<number>();
+    const broadcaster = broadcast(src.source);
+    const iter = broadcaster.subscribe()[Symbol.asyncIterator]();
+
+    const p1 = iter.next();
+    src.push(1);
+    expect((await p1).value).toBe(1);
+
+    // Push 2 and 3, then fail upstream while consumer has not pulled 2 yet.
+    src.push(2);
+    src.push(3);
+    await flush();
+    src.fail(new Error("after-three"));
+    await flush();
+
+    expect((await iter.next()).value).toBe(2);
+    expect((await iter.next()).value).toBe(3);
+    await expect(iter.next()).rejects.toThrow("after-three");
+    await broadcaster.close();
+  });
+
+  it("closes a bounded subscription when the factory throws so a second next() resolves done", async () => {
+    let calls = 0;
+    const broadcaster = broadcast(
+      () => {
+        calls += 1;
+        if (calls === 1) {
+          throw new Error("factory boom");
+        }
+        const ctrl = controllable<string>();
+        ctrl.push("recovered");
+        ctrl.end();
+        return ctrl.source;
+      },
+      { maxBuffered: 4 }
+    );
+
+    const failedIter = broadcaster.subscribe()[Symbol.asyncIterator]();
+    await expect(failedIter.next()).rejects.toThrow("factory boom");
+    expect((await failedIter.next()).done).toBe(true);
+
+    // A fresh subscription retries the factory cleanly.
+    const freshIter = broadcaster.subscribe()[Symbol.asyncIterator]();
+    expect((await freshIter.next()).value).toBe("recovered");
+    expect((await freshIter.next()).done).toBe(true);
+    await broadcaster.close();
+  });
+
+  it("waits for an async previous source close before opening its ref-counted replacement", async () => {
+    const order: string[] = [];
+    let releaseFirstClose!: () => void;
+    const runs: ReturnType<typeof controllable<string>>[] = [];
+
+    const factory = vi.fn(() => {
+      const idx = runs.length + 1;
+      order.push(`open-${idx}`);
+      const ctrl = controllable<string>();
+      const origClose = ctrl.source.close;
+      runs.push(ctrl);
+      return {
+        ...ctrl.source,
+        close: async () => {
+          order.push(`close-start-${idx}`);
+          if (idx === 1) {
+            await new Promise<void>((resolve) => {
+              releaseFirstClose = resolve;
+            });
+          }
+          await origClose();
+          order.push(`close-end-${idx}`);
+        },
+      };
+    });
+
+    const broadcaster = broadcast(factory, { maxBuffered: 4 });
+    const iter1 = broadcaster.subscribe()[Symbol.asyncIterator]();
+    const p1 = iter1.next();
+    runs[0]?.push("a");
+    expect((await p1).value).toBe("a");
+
+    // Start closing iter1 (blocks in close-start-1), then immediately subscribe iter2.
+    const closing1 = iter1.return?.();
+    await flush();
+    const iter2 = broadcaster.subscribe()[Symbol.asyncIterator]();
+    const p2 = iter2.next();
+    await flush();
+
+    // Replacement source must NOT open while source 1 is still closing.
+    expect(factory).toHaveBeenCalledTimes(1);
+    expect(order).toEqual(["open-1", "close-start-1"]);
+
+    releaseFirstClose();
+    await closing1;
+    await flush();
+
+    expect(factory).toHaveBeenCalledTimes(2);
+    expect(order).toEqual(["open-1", "close-start-1", "close-end-1", "open-2"]);
+    runs[1]?.push("b");
+    expect((await p2).value).toBe("b");
+
+    await broadcaster.close();
+  });
 });

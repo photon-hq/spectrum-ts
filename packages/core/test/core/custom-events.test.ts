@@ -11,6 +11,7 @@ import z from "zod";
 import { definePlatform } from "@/platform/define";
 import type {
   EventBufferPolicy,
+  EventChannelDeclaration,
   PlatformDef,
   PlatformInstance,
 } from "@/platform/types";
@@ -74,13 +75,16 @@ const makeEventProvider = <const Name extends string>(
   };
 };
 
-// Compile-time regression guard: unparameterized `SpectrumInstance` and
-// `PlatformInstance<AnyPlatformDef>` must NOT inherit a `[key: string]` index
-// signature from `AnyPlatformDef["events"]` (otherwise misspelled properties
-// like `app.messsages` would silently typecheck as `AsyncIterable<any>`).
+// Compile-time regression guard: unparameterized `SpectrumInstance` and a
+// `PlatformInstance` whose `events` map is wildcard `Record<string, ...>` must
+// NOT inherit a `[key: string]` index signature (otherwise misspelled properties
+// like `app.messsages` or `inst.messsages` would silently typecheck).
+type WildcardEventsDef = Omit<PlatformDef, "events"> & {
+  events?: Record<string, EventChannelDeclaration>;
+};
 const assertStrictDefaultTypes = (
   app: SpectrumInstance,
-  inst: PlatformInstance<PlatformDef>
+  inst: PlatformInstance<WildcardEventsDef>
 ): [unknown, unknown] => [
   // @ts-expect-error misspelled property must remain a compile error
   app.messsages,
@@ -421,7 +425,13 @@ describe("custom platform events (lazy subscription, multi-subscriber, ref-count
           stream<string>((emit, end) => {
             emit("pong").then(() => end());
           }),
+        fnEvent: () =>
+          stream<() => string>((emit, end) => {
+            emit(() => "called").then(() => end());
+          }),
         stop: () => stream<string>(() => undefined),
+        // biome-ignore lint/suspicious/noThenProperty: intentionally tests reserved `then` collision
+        then: () => stream<string>(() => undefined),
         webhook: () => stream<string>(() => undefined),
       },
       send: () => Promise.resolve(undefined),
@@ -433,14 +443,16 @@ describe("custom platform events (lazy subscription, multi-subscriber, ref-count
     });
     const inst = colliding(app);
 
-    // Framework methods remain intact on both platform instance and Spectrum instance.
+    // Framework methods & thenable safety remain intact on both surfaces.
     expect(typeof inst.getMessage).toBe("function");
     expect(typeof app.edit).toBe("function");
     expect(typeof app.stop).toBe("function");
     expect(typeof app.webhook).toBe("function");
     expect("stop" in inst).toBe(false);
     expect("edit" in inst).toBe(false);
+    expect("then" in inst).toBe(false);
     expect("webhook" in inst).toBe(false);
+    expect(await Promise.resolve(app)).toBe(app);
 
     // Primitive payload on `app.ping` is wrapped under `{ platform, payload }`.
     const pingIter = app.ping[Symbol.asyncIterator]();
@@ -455,6 +467,19 @@ describe("custom platform events (lazy subscription, multi-subscriber, ref-count
         platform: "colliding_event_platform",
         payload: "pong",
       });
+    }
+
+    // Callable payload on `app.fnEvent` is typed and delivered as `{ platform, payload }`.
+    const fnIter = app.fnEvent[Symbol.asyncIterator]();
+    const fnResult = await fnIter.next();
+    expect(fnResult.done).toBe(false);
+    if (!fnResult.done) {
+      const wrappedFn: {
+        readonly platform: "colliding_event_platform";
+        readonly payload: () => string;
+      } = fnResult.value;
+      expect(wrappedFn.platform).toBe("colliding_event_platform");
+      expect(wrappedFn.payload()).toBe("called");
     }
 
     // `unknown` payload does not require a `payload` wrapper key at the type level.
@@ -473,5 +498,60 @@ describe("custom platform events (lazy subscription, multi-subscriber, ref-count
     }
 
     await app.stop();
+    // `Promise.resolve(app)` remains safe after `stop()` even when a provider declared `events.then`.
+    expect(await Promise.resolve(app)).toBe(app);
+  });
+
+  it("exits break and app.stop() promptly for a custom event AsyncIterable without return()", async () => {
+    const noReturnPlatform = definePlatform("no_return_event_platform", {
+      config: z.object({}),
+      lifecycle: { createClient: () => Promise.resolve({}) },
+      user: { resolve: async ({ input }) => ({ id: input.userID }) },
+      space: {
+        create: async ({ input }) => ({ id: input.users[0]?.id ?? "space-1" }),
+      },
+      messages: () =>
+        stream<never>(() => {
+          // idle
+        }),
+      events: {
+        tick: (): AsyncIterable<{ readonly n: number }> => ({
+          [Symbol.asyncIterator]: () => {
+            let sent = false;
+            return {
+              next: () => {
+                if (!sent) {
+                  sent = true;
+                  return Promise.resolve({ done: false, value: { n: 1 } });
+                }
+                return new Promise(() => undefined);
+              },
+            };
+          },
+        }),
+      },
+      send: () => Promise.resolve(undefined),
+    });
+
+    const app = await Spectrum({
+      ...baseConfig,
+      providers: [noReturnPlatform.config({})],
+    });
+    const inst = noReturnPlatform(app);
+
+    const seen: number[] = [];
+    expect(
+      await withinMs(
+        (async () => {
+          for await (const item of inst.tick) {
+            seen.push(item.n);
+            break;
+          }
+        })(),
+        1000
+      )
+    ).toBe("resolved");
+    expect(seen).toEqual([1]);
+    expect(await withinMs(app.stop(), 1000)).toBe("resolved");
   });
 });

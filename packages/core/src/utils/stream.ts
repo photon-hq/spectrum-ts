@@ -217,44 +217,81 @@ const resolveMaxBuffered = (
   );
 };
 
+interface SeqEntry<T> {
+  readonly seq: number;
+  readonly value: T;
+}
+
+interface RingQueue<T> {
+  clear(): void;
+  peek(): T | undefined;
+  push(value: T): void;
+  shift(): T | undefined;
+  readonly size: number;
+}
+
+const createRingQueue = <T>(capacity: number): RingQueue<T> => {
+  const buf: (T | undefined)[] = new Array(capacity);
+  let head = 0;
+  let count = 0;
+  return {
+    get size() {
+      return count;
+    },
+    peek: () => (count > 0 ? buf[head] : undefined),
+    push: (value: T) => {
+      buf[(head + count) % capacity] = value;
+      count += 1;
+    },
+    shift: () => {
+      if (count === 0) {
+        return;
+      }
+      const value = buf[head];
+      buf[head] = undefined;
+      head = (head + 1) % capacity;
+      count -= 1;
+      return value;
+    },
+    clear: () => {
+      buf.fill(undefined);
+      head = 0;
+      count = 0;
+    },
+  };
+};
+
+// O(1) bounded FIFO queue with optional priority preservation: ordinary and
+// preserved items live in separate ring queues tagged with a monotonic sequence
+// number, so ordinary eviction never shifts retained entries while `next()`
+// still drains in exact global arrival order.
 const createBoundedQueue = <T>(
   limit: number,
   preserve?: (value: T) => boolean
 ): BoundedQueue<T> => {
-  const ring: (T | undefined)[] = new Array(limit);
+  const ordinary = createRingQueue<SeqEntry<T>>(limit);
+  const preserved = preserve ? createRingQueue<SeqEntry<T>>(limit) : undefined;
   const waiters: QueueWaiter<T>[] = [];
-  let head = 0;
-  let size = 0;
+  let nextSeq = 0;
   let ended = false;
   let closed = false;
   let hasTerminalError = false;
   let terminalError: unknown;
 
-  const findEvictionOffset = (): number => {
-    if (!preserve) {
-      return 0;
-    }
-    for (let offset = 0; offset < size; offset += 1) {
-      const item = ring[(head + offset) % limit] as T;
-      if (!preserve(item)) {
-        return offset;
-      }
-    }
-    return -1;
-  };
+  const totalSize = (): number => ordinary.size + (preserved?.size ?? 0);
 
-  const removeAtOffset = (offset: number): void => {
-    if (offset === 0) {
-      ring[head] = undefined;
-      head = (head + 1) % limit;
-      size -= 1;
-      return;
+  const shiftOldest = (): T | undefined => {
+    const o = ordinary.peek();
+    const p = preserved?.peek();
+    if (o && p) {
+      return o.seq < p.seq
+        ? ordinary.shift()?.value
+        : preserved?.shift()?.value;
     }
-    for (let i = offset; i < size - 1; i += 1) {
-      ring[(head + i) % limit] = ring[(head + i + 1) % limit];
+    if (p) {
+      return preserved?.shift()?.value;
     }
-    ring[(head + size - 1) % limit] = undefined;
-    size -= 1;
+    return ordinary.shift()?.value;
   };
 
   const push = (value: T): QueuePushResult => {
@@ -267,17 +304,17 @@ const createBoundedQueue = <T>(
       return { evicted: false, evictedPreserved: false };
     }
 
+    const isPreserved = preserved !== undefined && preserve?.(value) === true;
     let evicted = false;
     let evictedPreserved = false;
-    if (size === limit) {
-      const evictOffset = findEvictionOffset();
-      if (evictOffset >= 0) {
-        removeAtOffset(evictOffset);
+    if (totalSize() === limit) {
+      if (ordinary.size > 0) {
+        ordinary.shift();
         evicted = true;
-      } else if (preserve?.(value)) {
+      } else if (isPreserved && preserved) {
         // Every buffered slot holds a preserved item and the incoming item is
         // also preserved: evict the oldest preserved item for the fresher one.
-        removeAtOffset(0);
+        preserved.shift();
         evicted = true;
         evictedPreserved = true;
       } else {
@@ -287,9 +324,13 @@ const createBoundedQueue = <T>(
       }
     }
 
-    const tail = (head + size) % limit;
-    ring[tail] = value;
-    size += 1;
+    const entry: SeqEntry<T> = { seq: nextSeq, value };
+    nextSeq += 1;
+    if (isPreserved && preserved) {
+      preserved.push(entry);
+    } else {
+      ordinary.push(entry);
+    }
     return { evicted, evictedPreserved };
   };
 
@@ -326,9 +367,8 @@ const createBoundedQueue = <T>(
     ended = true;
     hasTerminalError = false;
     terminalError = undefined;
-    ring.fill(undefined);
-    head = 0;
-    size = 0;
+    ordinary.clear();
+    preserved?.clear();
     while (waiters.length > 0) {
       waiters.shift()?.resolve({ value: undefined, done: true });
     }
@@ -338,12 +378,8 @@ const createBoundedQueue = <T>(
     if (closed) {
       return Promise.resolve({ value: undefined, done: true });
     }
-    if (size > 0) {
-      const value = ring[head] as T;
-      ring[head] = undefined;
-      head = (head + 1) % limit;
-      size -= 1;
-      return Promise.resolve({ value, done: false });
+    if (totalSize() > 0) {
+      return Promise.resolve({ value: shiftOldest() as T, done: false });
     }
     if (ended) {
       if (hasTerminalError) {
@@ -400,6 +436,8 @@ export function broadcast<T>(
   const drainingConsumers = new Set<BroadcastConsumer<T>>();
   const pendingClosures = new Set<Promise<void>>();
   let activeRun: PumpRun<T> | undefined;
+  let closingRun: Promise<void> | undefined;
+  let pendingLaunch = false;
   let fixedTerminated = false;
   let fixedTerminalError: unknown;
   let closed = false;
@@ -435,12 +473,21 @@ export function broadcast<T>(
     if (activeRun === run) {
       activeRun = undefined;
     }
-    return trackClose(
+    const closing = trackClose(
       run.source
         .close()
         .catch(ignoreCleanupError)
         .then(() => run.pump.catch(ignoreCleanupError))
     );
+    if (refCounted) {
+      closingRun = closing;
+      closing.finally(() => {
+        if (closingRun === closing) {
+          closingRun = undefined;
+        }
+      });
+    }
+    return closing;
   };
 
   const releaseSourceIfIdle = (): Promise<void> => {
@@ -456,28 +503,27 @@ export function broadcast<T>(
     }
   };
 
-  const drainAndEndConsumers = async (
-    doomed: readonly BroadcastConsumer<T>[]
-  ): Promise<void> => {
-    for (const consumer of doomed) {
-      drainingConsumers.add(consumer);
-    }
-    try {
-      await Promise.allSettled(doomed.map((consumer) => consumer.drain()));
-    } finally {
-      for (const consumer of doomed) {
+  // Drain each consumer independently before reporting EOF or an upstream
+  // error, so fast readers finish immediately without waiting on slow peers
+  // and queued unbounded items are delivered before an upstream error lands.
+  // Keeping each consumer in `drainingConsumers` lets `close()` cancel immediately.
+  const finishConsumer = (
+    consumer: BroadcastConsumer<T>,
+    error?: unknown
+  ): void => {
+    drainingConsumers.add(consumer);
+    consumer
+      .drain()
+      .catch(ignoreCleanupError)
+      .finally(() => {
         drainingConsumers.delete(consumer);
-      }
-    }
-    if (closed) {
-      return;
-    }
-    for (const consumer of doomed) {
-      consumer.end();
-    }
+        if (!closed) {
+          consumer.end(error);
+        }
+      });
   };
 
-  const finishRun = async (run: PumpRun<T>, error?: unknown): Promise<void> => {
+  const finishRun = (run: PumpRun<T>, error?: unknown): void => {
     if (closed || run.stopped || activeRun !== run) {
       return;
     }
@@ -486,27 +532,23 @@ export function broadcast<T>(
       fixedTerminated = true;
       fixedTerminalError = error ?? fixedTerminalError;
     }
-    // Snapshot and detach `run`'s consumers BEFORE awaiting `drain()` so any
-    // consumer subscribing during async teardown starts a fresh run instead of
-    // being terminated (and leaving its run orphaned) by this run's cleanup.
+    // Snapshot and detach `run`'s consumers BEFORE draining so any consumer
+    // subscribing during async drain starts a fresh run instead of being
+    // terminated (and leaving its run orphaned) by this run's cleanup.
     const doomed = Array.from(consumers);
     consumers.clear();
-    if (doomed.length === 0) {
-      return;
+    for (const consumer of doomed) {
+      finishConsumer(consumer, error);
     }
-    if (error !== undefined) {
-      for (const consumer of doomed) {
-        consumer.end(error);
-      }
-      return;
-    }
-    // Natural EOF: wait for in-flight deliveries to drain before ending each
-    // consumer so values queued just before EOF still reach them.
-    await drainAndEndConsumers(doomed);
   };
 
-  const startPump = () => {
-    if (closed || activeRun || (!refCounted && fixedTerminated)) {
+  const launchPump = (): void => {
+    if (
+      closed ||
+      activeRun ||
+      consumers.size === 0 ||
+      (!refCounted && fixedTerminated)
+    ) {
       return;
     }
     const source = refCounted
@@ -527,11 +569,39 @@ export function broadcast<T>(
           }
           fanOut(value);
         }
-        await finishRun(run);
+        finishRun(run);
       } catch (error) {
-        await finishRun(run, error);
+        finishRun(run, error);
       }
     })();
+  };
+
+  const startPump = (): void => {
+    if (closed || activeRun || (!refCounted && fixedTerminated)) {
+      return;
+    }
+    // In ref-counted mode, wait for an in-flight previous source teardown to
+    // settle before opening its replacement so single-slot producers never overlap.
+    if (refCounted && closingRun) {
+      if (pendingLaunch) {
+        return;
+      }
+      pendingLaunch = true;
+      const waitFor = closingRun;
+      waitFor.finally(() => {
+        pendingLaunch = false;
+        if (closed || activeRun || consumers.size === 0) {
+          return;
+        }
+        try {
+          startPump();
+        } catch (error) {
+          closeConsumers(error);
+        }
+      });
+      return;
+    }
+    launchPump();
   };
 
   const subscribeBounded = (limit: number): ManagedStream<T> => {
@@ -574,6 +644,8 @@ export function broadcast<T>(
         startPump();
       } catch (error) {
         consumers.delete(consumer);
+        disposed = true;
+        queue.close();
         throw error;
       }
     };

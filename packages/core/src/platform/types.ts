@@ -280,6 +280,7 @@ export type ReservedSpectrumEventNames =
   | "webhook"
   | "messages"
   | "config"
+  | "then"
   | "__internal"
   | "__providers";
 
@@ -669,17 +670,19 @@ interface ExtractCustomEventNames extends Fn {
     : never;
 }
 
-// Matches `createCustomEventStream` at runtime: object payloads are spread
-// with `platform`; concrete primitive / null payloads are wrapped under
-// `payload`; an `unknown` payload may be either at runtime so `payload` is not
-// required.
+// Matches `createCustomEventStream` at runtime: plain object payloads are
+// spread with `platform`; callable, primitive, and null payloads (`typeof v !==
+// "object" || v === null`) are wrapped under `payload`; an `unknown` payload
+// may be either at runtime so `payload` is not required.
 type AnnotateCustomEvent<TPayload, TPlatform extends string> = [
   unknown,
 ] extends [TPayload]
   ? { readonly platform: TPlatform; [key: string]: unknown }
-  : TPayload extends object
-    ? Omit<TPayload, "platform"> & { readonly platform: TPlatform }
-    : { readonly platform: TPlatform; readonly payload: TPayload };
+  : TPayload extends (...args: never[]) => unknown
+    ? { readonly platform: TPlatform; readonly payload: TPayload }
+    : TPayload extends object
+      ? Omit<TPayload, "platform"> & { readonly platform: TPlatform }
+      : { readonly platform: TPlatform; readonly payload: TPayload };
 
 interface ToCustomEventVariant<EventName extends string> extends Fn {
   return: this["arg0"] extends PlatformProviderConfig<infer Def>

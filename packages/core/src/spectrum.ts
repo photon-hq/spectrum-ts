@@ -24,7 +24,10 @@ import {
   type ProviderMessageRecord,
   wrapProviderMessage,
 } from "./platform/build";
-import { resolveEventChannel } from "./platform/define";
+import {
+  RESERVED_SPECTRUM_EVENT_KEY_SET,
+  resolveEventChannel,
+} from "./platform/define";
 import type {
   AnyPlatformDef,
   CustomEventStreams,
@@ -76,6 +79,67 @@ const lifecycleLog = createLogger("spectrum.lifecycle");
 const messageLog = createLogger("spectrum.message");
 
 const ignoreCleanupError = () => undefined;
+
+const ADAPT_STOP: unique symbol = Symbol("adapt-stop");
+
+// Adapt any AsyncIterable into a ManagedStream, optionally projecting each
+// source value into zero or more output values via `project`. The pump is the
+// only layer between the source and the stream, so cleanup's
+// `iterator.return()` reaches the provider's own source directly; racing a
+// single-slot `wakeStop` signal ensures an AsyncIterable without a `return()`
+// method still unblocks `break` and `app.stop()` immediately.
+const adaptIterable = <TIn, TOut = TIn>(
+  iterable: AsyncIterable<TIn>,
+  project?: (value: TIn, emit: (out: TOut) => Promise<void>) => Promise<void>
+): ManagedStream<TOut> =>
+  stream<TOut>((emit, end) => {
+    const iterator = iterable[Symbol.asyncIterator]();
+    let stopped = false;
+    let wakeStop: (() => void) | undefined;
+
+    const nextOrStop = (): Promise<IteratorResult<TIn> | typeof ADAPT_STOP> => {
+      if (stopped) {
+        return Promise.resolve(ADAPT_STOP);
+      }
+      const nextPromise = iterator.next();
+      nextPromise.catch(ignoreCleanupError);
+      return new Promise((resolve, reject) => {
+        wakeStop = () => resolve(ADAPT_STOP);
+        nextPromise.then(resolve, reject);
+      });
+    };
+
+    const deliver = (value: TIn): Promise<void> =>
+      project ? project(value, emit) : emit(value as unknown as TOut);
+
+    const pump = (async () => {
+      try {
+        while (!stopped) {
+          const result = await nextOrStop();
+          wakeStop = undefined;
+          if (result === ADAPT_STOP || stopped || result.done) {
+            break;
+          }
+          await deliver(result.value);
+        }
+        if (!stopped) {
+          end();
+        }
+      } catch (error) {
+        if (!stopped) {
+          end(error);
+        }
+      }
+    })();
+
+    return async () => {
+      stopped = true;
+      wakeStop?.();
+      wakeStop = undefined;
+      await iterator.return?.();
+      await pump.catch(ignoreCleanupError);
+    };
+  });
 
 // ---------------------------------------------------------------------------
 // SpectrumInstance — the typed return of Spectrum()
@@ -408,42 +472,6 @@ export async function Spectrum<
 
   let stopped = false;
 
-  // Adapt any AsyncIterable into a ManagedStream, optionally projecting each
-  // source value into zero or more output values via `project`. The pump is the
-  // only generator layer between the source and the stream, so cleanup's
-  // `iterator.return()` reaches the provider's own source directly — for a
-  // Repeater-backed ManagedStream or an AsyncQueue that settles immediately,
-  // which is what lets `stop()` cancel a parked read instead of deadlocking.
-  const adaptIterable = <TIn, TOut = TIn>(
-    iterable: AsyncIterable<TIn>,
-    project?: (value: TIn, emit: (out: TOut) => Promise<void>) => Promise<void>
-  ): ManagedStream<TOut> =>
-    stream<TOut>((emit, end) => {
-      const iterator = iterable[Symbol.asyncIterator]();
-
-      const pump = (async () => {
-        try {
-          let result = await iterator.next();
-          while (!result.done) {
-            if (project) {
-              await project(result.value, emit);
-            } else {
-              await emit(result.value as unknown as TOut);
-            }
-            result = await iterator.next();
-          }
-          end();
-        } catch (error) {
-          end(error);
-        }
-      })();
-
-      return async () => {
-        await iterator.return?.();
-        await pump.catch(ignoreCleanupError);
-      };
-    });
-
   // Resolve a raw provider record into fully-built [space, message] tuples.
   // Shared by the message stream and the synchronous webhook() path so both
   // produce identical Spaces/Messages (including group flattening).
@@ -713,7 +741,9 @@ export async function Spectrum<
         );
         const state = { client, config: userConfig, definition: def, store };
         for (const eventName of Object.keys(def.events ?? {})) {
-          declaredCustomEventNames.add(eventName);
+          if (!RESERVED_SPECTRUM_EVENT_KEY_SET.has(eventName)) {
+            declaredCustomEventNames.add(eventName);
+          }
         }
         platformStates.set(def.name, {
           ...state,

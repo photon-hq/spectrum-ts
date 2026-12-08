@@ -4,9 +4,10 @@ import {
   type MessageEvent,
   type Message as SDKMessage,
 } from "@photon-ai/advanced-imessage/grpc";
-import { type Message, Spectrum } from "@spectrum-ts/core";
+import { Spectrum } from "@spectrum-ts/core";
 import { stubCloud } from "@spectrum-ts/test-support/cloud";
 import { makeQueue } from "@spectrum-ts/test-support/platform";
+import { collectUntilIdle } from "@spectrum-ts/test-support/timing";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { imessage } from "@/index";
 import { getRemoteAttachment } from "@/remote/attachments";
@@ -49,6 +50,7 @@ afterEach(() => {
 const CREATED_AT = new Date("2026-12-07T02:23:16.000Z");
 const CHAT_GUID = "iMessage;-;+15551230001";
 const LINE_PHONE = "+14155559315";
+const ATTACHMENT_PLACEHOLDER = "\uFFFC";
 
 const idleEventStream = () => {
   const queue = makeQueue<never>();
@@ -92,7 +94,8 @@ const inboundAttachmentEvent = (
   sequence: number,
   guid: string,
   attachment: SDKMessage["content"]["attachments"][number],
-  messageOverrides: Partial<SDKMessage> = {}
+  messageOverrides: Partial<SDKMessage> = {},
+  text?: string
 ): MessageEvent =>
   ({
     chatGuid: CHAT_GUID,
@@ -104,6 +107,7 @@ const inboundAttachmentEvent = (
         attachments: [attachment],
         formatting: [],
         mentions: [],
+        ...(text === undefined ? {} : { text }),
       },
       dataDetectorResultsPresent: false,
       dateCreated: CREATED_AT,
@@ -139,7 +143,7 @@ const inboundAttachmentEvent = (
   }) as MessageEvent;
 
 describe("iMessage negative attachment size", () => {
-  it("delivers inbound attachments and voice messages with negative totalBytes through Spectrum without warnings", async () => {
+  it("delivers inbound attachments, voice messages, and multipart groups with negative totalBytes through Spectrum without warnings", async () => {
     const events: MessageEvent[] = [
       inboundAttachmentEvent(1, "msg-neg-att", attachmentInfo("att-neg", -1)),
       inboundAttachmentEvent(
@@ -152,8 +156,15 @@ describe("iMessage negative attachment size", () => {
         }),
         { isAudioMessage: true }
       ),
-      inboundAttachmentEvent(3, "msg-zero-att", attachmentInfo("att-zero", 0)),
-      inboundAttachmentEvent(4, "msg-pos-att", attachmentInfo("att-pos", 1024)),
+      inboundAttachmentEvent(
+        3,
+        "msg-neg-group",
+        attachmentInfo("att-group-neg", -1),
+        { partCount: 2 },
+        `caption ${ATTACHMENT_PLACEHOLDER}`
+      ),
+      inboundAttachmentEvent(4, "msg-zero-att", attachmentInfo("att-zero", 0)),
+      inboundAttachmentEvent(5, "msg-pos-att", attachmentInfo("att-pos", 1024)),
     ];
 
     const remote = {
@@ -180,25 +191,21 @@ describe("iMessage negative attachment size", () => {
     });
     onTestFinished(() => app.stop());
 
-    const iterator = app.messages[Symbol.asyncIterator]();
-    const received: Message[] = [];
-    while (received.length < events.length) {
-      const next = await iterator.next();
-      expect(next.done).toBe(false);
-      if (next.done) {
-        throw new Error("expected message");
-      }
-      received.push(next.value[1]);
-    }
+    const tuples = await collectUntilIdle({
+      [Symbol.asyncIterator]: () => app.messages[Symbol.asyncIterator](),
+      close: () => app.stop(),
+    });
+    const received = tuples.map(([, message]) => message);
 
     expect(received.map((m) => m.id)).toEqual([
       "msg-neg-att",
       "msg-neg-voice",
+      "msg-neg-group",
       "msg-zero-att",
       "msg-pos-att",
     ]);
 
-    const [negAtt, negVoice, zeroAtt, posAtt] = received;
+    const [negAtt, negVoice, negGroup, zeroAtt, posAtt] = received;
     expect(negAtt?.content).toMatchObject({
       id: "att-neg",
       mimeType: "image/jpeg",
@@ -225,6 +232,25 @@ describe("iMessage negative attachment size", () => {
         : undefined
     ).toBe(-1);
 
+    expect(negGroup?.content.type).toBe("group");
+    if (negGroup?.content.type !== "group") {
+      throw new Error("expected multipart group");
+    }
+    expect(negGroup.content.items[0]?.content).toEqual({
+      text: "caption",
+      type: "text",
+    });
+    expect(negGroup.content.items[1]?.content).toMatchObject({
+      id: "att-group-neg",
+      size: undefined,
+      type: "attachment",
+    });
+    expect(
+      imessage.is(negGroup)
+        ? negGroup.attachmentMetadata?.[0]?.totalBytes
+        : undefined
+    ).toBe(-1);
+
     expect(zeroAtt?.content).toMatchObject({
       id: "att-zero",
       size: 0,
@@ -240,10 +266,15 @@ describe("iMessage negative attachment size", () => {
     expect(loggedWarnings.message).not.toHaveBeenCalled();
   });
 
-  it("omits size in getRemoteAttachment when totalBytes is negative", async () => {
+  it("omits size in getRemoteAttachment when totalBytes is negative or not a safe integer", async () => {
     const get = vi
       .fn()
       .mockResolvedValueOnce(attachmentInfo("att-neg", -1))
+      .mockResolvedValueOnce(attachmentInfo("att-float", 1.5))
+      .mockResolvedValueOnce(attachmentInfo("att-nan", Number.NaN))
+      .mockResolvedValueOnce(
+        attachmentInfo("att-inf", Number.POSITIVE_INFINITY)
+      )
       .mockResolvedValueOnce(attachmentInfo("att-zero", 0))
       .mockResolvedValueOnce(attachmentInfo("att-pos", 256));
     const remote = {
@@ -251,6 +282,9 @@ describe("iMessage negative attachment size", () => {
     } as unknown as AdvancedIMessage;
 
     const negative = await getRemoteAttachment(remote, "att-neg");
+    const float = await getRemoteAttachment(remote, "att-float");
+    const nan = await getRemoteAttachment(remote, "att-nan");
+    const inf = await getRemoteAttachment(remote, "att-inf");
     const zero = await getRemoteAttachment(remote, "att-zero");
     const positive = await getRemoteAttachment(remote, "att-pos");
 
@@ -261,6 +295,9 @@ describe("iMessage negative attachment size", () => {
       size: undefined,
       type: "attachment",
     });
+    expect(float?.size).toBeUndefined();
+    expect(nan?.size).toBeUndefined();
+    expect(inf?.size).toBeUndefined();
     expect(zero?.size).toBe(0);
     expect(positive?.size).toBe(256);
   });

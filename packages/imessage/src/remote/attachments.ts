@@ -80,19 +80,13 @@ export const downloadPrimaryAttachment = async (
 };
 
 /**
- * Map Apple's `totalBytes` to Spectrum's optional non-negative integer `size`.
- * Apple can report a negative value (e.g. `-1`) when an attachment's byte count
- * is unavailable; omitting `size` keeps the message deliverable instead of
- * failing `asAttachment` / `asVoice` validation.
+ * Map an attachment's `totalBytes` to Spectrum's optional non-negative integer
+ * `size`. Upstream can report a negative `totalBytes`; omit `size` when the
+ * value is not a non-negative safe integer instead of failing `asAttachment` /
+ * `asVoice` validation.
  */
-export const toAttachmentSize = (
-  totalBytes: number | undefined
-): number | undefined =>
-  totalBytes !== undefined &&
-  Number.isSafeInteger(totalBytes) &&
-  totalBytes >= 0
-    ? totalBytes
-    : undefined;
+export const toAttachmentSize = (totalBytes: number): number | undefined =>
+  Number.isSafeInteger(totalBytes) && totalBytes >= 0 ? totalBytes : undefined;
 
 /**
  * Fetch an attachment by GUID and wrap it as a spectrum `Attachment`. The

@@ -25,7 +25,13 @@ export const isCloudConfig = (
   config: WhatsAppConfig
 ): config is z.infer<typeof cloudConfig> => !("accessToken" in config);
 
-export const userSchema = z.object({});
+export const userSchema = z.object({
+  // The user's business-scoped user ID, e.g. "US.13491208655302741918", on
+  // every message Meta sends one with. A user whose phone number Meta doesn't
+  // share has it as their id; it tells an app that a user later seen by phone
+  // number is the same user.
+  businessScopedUserId: z.string().optional(),
+});
 
 export const spaceSchema = z.object({
   id: z.string(),

@@ -89,6 +89,9 @@ export { fusor, fusorEvent, isFusorClient, isFusorEvent } from "./fusor";
 export { definePlatform } from "./platform/define";
 export type {
   AnyPlatformDef,
+  EventBufferPolicy,
+  EventChannelConfig,
+  EventChannelDeclaration,
   EventProducer,
   Platform,
   PlatformDef,
@@ -133,7 +136,9 @@ export {
 // declaration output portable (TS2742) without reaching into core internals.
 export type { Store } from "./utils/store";
 export {
+  type BroadcastDropInfo,
   type Broadcaster,
+  type BroadcastOptions,
   broadcast,
   type ManagedStream,
   mergeStreams,

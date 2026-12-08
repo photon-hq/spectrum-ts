@@ -24,6 +24,7 @@ import {
   type ProviderMessageRecord,
   wrapProviderMessage,
 } from "./platform/build";
+import { resolveEventChannel } from "./platform/define";
 import type {
   AnyPlatformDef,
   CustomEventStreams,
@@ -398,8 +399,12 @@ export async function Spectrum<
   // Per-(platform, channel) event broadcasters (lazy: created on first subscribe).
   const eventBroadcasters = new Map<string, Broadcaster<unknown>>();
 
-  // Custom event streams keyed by event name
-  const customEventStreams = new Map<string, ManagedStream<unknown>>();
+  // Stateless multi-subscriber facades keyed by event name, plus all currently
+  // active merged streams created by `app.<event>[Symbol.asyncIterator]()` so
+  // `stop()` tears down every in-flight iteration.
+  const customEventFacades = new Map<string, AsyncIterable<unknown>>();
+  const activeCustomEventStreams = new Set<ManagedStream<unknown>>();
+  const declaredCustomEventNames = new Set<string>();
 
   let stopped = false;
 
@@ -577,28 +582,96 @@ export async function Spectrum<
     return broadcaster;
   };
 
-  // Broadcast a fusor platform's per-channel event queue so both the
-  // spectrum-level `spectrum.<channel>` stream and the instance-level
-  // `platform.<channel>` property can consume it independently. Returns
-  // undefined when the platform declared no such channel (every regular
-  // platform), so callers fall back to the producer path.
-  const getOrCreateEventBroadcast = (
-    platform: string,
-    channel: string
-  ): Broadcaster<unknown> | undefined => {
-    const queue = fusorEventSources.get(platform)?.get(channel);
-    if (!queue) {
-      return;
-    }
+  const assertEventNotStopped = (platform: string, channel: string): void => {
     if (stopped) {
       throw new Error(
         `Spectrum instance has been stopped; cannot subscribe to "${platform}" event "${channel}"`
       );
     }
-    const key = `${platform} ${channel}`;
+  };
+
+  // Broadcast a platform's custom event channel (either a fusor per-channel
+  // queue or a regular platform's `events[channel]` producer) so both the
+  // spectrum-level `spectrum.<channel>` stream and the instance-level
+  // `platform.<channel>` property share one lazy subscription and tear down
+  // cleanly on `stop()`.
+  //
+  // - Fusor channels stay on a fixed single source (unbounded; 1 -> 0 never
+  //   closes the long-lived Fusor `AsyncQueue`, only `stop()` does).
+  // - Regular platform producers use a 0 <-> 1 reference-counted source
+  //   factory so tearing down the last consumer immediately releases the
+  //   upstream subscription (e.g. gRPC stream) and later iterations re-open it.
+  // - Bounded/priority buffering applies only when the channel declares a
+  //   `buffer` policy; channels without one stay lossless/unbounded.
+  const getOrCreateEventBroadcast = (
+    state: {
+      client: unknown;
+      config: unknown;
+      definition: AnyPlatformDef;
+      store: Store;
+    },
+    channel: string
+  ): Broadcaster<unknown> | undefined => {
+    const platform = state.definition.name;
+    const declared = state.definition.events?.[channel];
+    if (declared === undefined) {
+      return;
+    }
+    assertEventNotStopped(platform, channel);
+    const queue = fusorEventSources.get(platform)?.get(channel);
+    const { buffer, producer } = resolveEventChannel(declared);
+    if (!(queue || producer)) {
+      return;
+    }
+    const key = `${platform}\u0000${channel}`;
     let broadcaster = eventBroadcasters.get(key);
     if (!broadcaster) {
-      broadcaster = broadcast(adaptIterable(queue.iterable));
+      const broadcastOptions = buffer
+        ? {
+            maxBuffered: buffer.maxBuffered,
+            preserve: buffer.preserve,
+            onDrop: (
+              droppedCount: number,
+              info: { readonly limit: number; readonly preserved: boolean }
+            ) => {
+              const attrs = {
+                "spectrum.event.buffer_limit": info.limit,
+                "spectrum.event.dropped_count": droppedCount,
+                "spectrum.event.name": channel,
+                "spectrum.event.preserved_evicted": info.preserved,
+                "spectrum.provider": platform,
+              };
+              if (info.preserved) {
+                lifecycleLog.error(
+                  "custom event subscriber buffer full of preserved events; evicting oldest preserved event",
+                  attrs
+                );
+                return;
+              }
+              if (droppedCount === 1 || droppedCount % info.limit === 0) {
+                lifecycleLog.warn(
+                  "custom event subscriber buffer full; dropping event",
+                  attrs
+                );
+              }
+            },
+          }
+        : undefined;
+
+      broadcaster = queue
+        ? broadcast(adaptIterable(queue.iterable), broadcastOptions)
+        : broadcast(
+            () =>
+              adaptIterable(
+                (producer as NonNullable<typeof producer>)({
+                  client: state.client,
+                  config: state.config,
+                  projectConfig,
+                  store: state.store,
+                })
+              ),
+            broadcastOptions
+          );
       eventBroadcasters.set(key, broadcaster);
     }
     return broadcaster;
@@ -639,13 +712,18 @@ export async function Spectrum<
             })
         );
         const state = { client, config: userConfig, definition: def, store };
+        for (const eventName of Object.keys(def.events ?? {})) {
+          declaredCustomEventNames.add(eventName);
+        }
         platformStates.set(def.name, {
           ...state,
+          assertNotStopped: (channel: string) =>
+            assertEventNotStopped(def.name, channel),
           projectConfig,
           subscribeMessages: () =>
             getOrCreateMessageBroadcast(state).subscribe(),
           subscribeEvent: (channel: string) =>
-            getOrCreateEventBroadcast(def.name, channel)?.subscribe(),
+            getOrCreateEventBroadcast(state, channel)?.subscribe(),
         });
         signal?.throwIfAborted();
       }
@@ -817,29 +895,15 @@ export async function Spectrum<
     stream<unknown>((emit, end) => {
       const providerStreams: ManagedStream<unknown>[] = [];
       for (const state of platformStates.values()) {
-        const { client, config, definition, store } = state;
+        const { definition } = state;
 
-        // Resolve this platform's raw source for `eventName`: a fusor platform's
-        // per-channel fanout (declared as a schema, fed by `fusorEvent(...)`) or
-        // a regular platform's producer. Skip platforms that have neither.
-        let source: AsyncIterable<unknown> | undefined =
-          state.subscribeEvent?.(eventName);
-        if (!source) {
-          const producer = definition.events?.[eventName];
-          if (typeof producer !== "function") {
-            continue;
-          }
-          source = (
-            producer as (ctx: {
-              client: unknown;
-              config: unknown;
-              projectConfig: ProjectData | undefined;
-              store: Store;
-            }) => AsyncIterable<unknown>
-          )({ client, config, projectConfig, store });
+        // Resolve this platform's raw source for `eventName` via the shared
+        // per-(platform, channel) broadcaster (handles both fusor queues and
+        // regular platform producers). Skip platforms that declare neither.
+        const providerEvents = state.subscribeEvent?.(eventName);
+        if (!providerEvents) {
+          continue;
         }
-
-        const providerEvents = source;
         providerStreams.push(
           adaptIterable<unknown, unknown>(
             providerEvents,
@@ -910,7 +974,7 @@ export async function Spectrum<
 
     const streamShutdowns = [
       messagesStream.close(),
-      ...Array.from(customEventStreams.values(), (eventStream) =>
+      ...Array.from(activeCustomEventStreams, (eventStream) =>
         eventStream.close()
       ),
       ...Array.from(messageBroadcasters.values(), (broadcaster) =>
@@ -969,7 +1033,8 @@ export async function Spectrum<
     await streamSettled.catch(() => undefined);
     const streamCloseMs = Math.round(performance.now() - streamCloseStart);
 
-    customEventStreams.clear();
+    activeCustomEventStreams.clear();
+    customEventFacades.clear();
     messageBroadcasters.clear();
     eventBroadcasters.clear();
     platformStates.clear();
@@ -991,17 +1056,68 @@ export async function Spectrum<
 
   const messages: AsyncIterable<[Space, Message]> = messagesStream;
 
-  // Proxy for flat custom event access (app.typing, app.readReceipt, etc.)
+  // Proxy for flat custom event access (app.messageStatus, app.typing, etc.).
+  // Returns a cached stateless `AsyncIterable` facade per event name so
+  // `app.<event> === app.<event>`, concurrent consumers each receive an
+  // independent merged subscription, and breaking out of a loop closes that
+  // subscription (releasing 0 <-> 1 provider streams when idle) while leaving
+  // the property re-iterable.
   const customEventProxy = new Proxy(
-    {} as Record<string, AsyncIterable<unknown>>,
+    {} as Record<string, AsyncIterable<unknown> | undefined>,
     {
       get(_target, prop: string) {
-        let eventStream = customEventStreams.get(prop);
-        if (!eventStream) {
-          eventStream = createCustomEventStream(prop);
-          customEventStreams.set(prop, eventStream);
+        if (!declaredCustomEventNames.has(prop)) {
+          return;
         }
-        return eventStream;
+        if (stopped) {
+          throw new Error(
+            `Spectrum instance has been stopped; cannot subscribe to event "${prop}"`
+          );
+        }
+        let facade = customEventFacades.get(prop);
+        if (!facade) {
+          facade = {
+            [Symbol.asyncIterator]() {
+              if (stopped) {
+                throw new Error(
+                  `Spectrum instance has been stopped; cannot subscribe to event "${prop}"`
+                );
+              }
+              const mergedStream = createCustomEventStream(prop);
+              activeCustomEventStreams.add(mergedStream);
+              const iterator = mergedStream[Symbol.asyncIterator]();
+              let cleaned = false;
+              const release = async (): Promise<void> => {
+                if (cleaned) {
+                  return;
+                }
+                cleaned = true;
+                activeCustomEventStreams.delete(mergedStream);
+                await mergedStream.close();
+              };
+              return {
+                async next() {
+                  try {
+                    const result = await iterator.next();
+                    if (result.done) {
+                      await release();
+                    }
+                    return result;
+                  } catch (error) {
+                    await release();
+                    throw error;
+                  }
+                },
+                async return() {
+                  await release();
+                  return { value: undefined, done: true };
+                },
+              };
+            },
+          };
+          customEventFacades.set(prop, facade);
+        }
+        return facade;
       },
     }
   );

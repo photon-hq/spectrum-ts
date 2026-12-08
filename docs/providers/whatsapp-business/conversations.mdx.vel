@@ -52,3 +52,34 @@ Meta ties the bubble to the message you're answering, so a few rules apply:
 - Showing the bubble also marks that message as read (blue ticks).
 - The bubble disappears when you reply or after 25 seconds, whichever comes first. Call `startTyping()` again for longer work.
 - `stopTyping()` is a no-op. Meta has no call to dismiss the bubble early.
+
+## Delivery status and async errors
+
+Meta Cloud API often accepts an outbound message synchronously with HTTP 200 and reports delivery failures asynchronously through status webhooks (for example error `131042` for a billing/payment issue or `131026` for an undeliverable recipient). Subscribe to `wa.messageStatus` (per-platform) or `app.messageStatus` (aggregated across providers with `platform: "whatsapp_business"`):
+
+```ts
+import {
+  whatsappBusiness,
+  type WhatsAppStatusUpdate,
+} from "spectrum-ts/providers/whatsapp-business";
+
+const wa = whatsappBusiness(app);
+
+for await (const update of wa.messageStatus) {
+  if (update.status === "failed") {
+    console.error(
+      "WhatsApp delivery failed",
+      update.id,
+      update.phoneNumberId,
+      update.errors
+    );
+  }
+}
+```
+
+Key behaviors and correlation notes:
+
+- **Shared connection & zero overhead when unused**: `messageStatus` shares the per-line gRPC subscription with `messages`. If you do not iterate `messageStatus`, status webhooks are discarded in O(1); breaking out of `messageStatus` closes the underlying stream once no `messages` or `messageStatus` consumers remain.
+- **Failure-preserving buffer**: Slow `messageStatus` consumers never stall `messages`. Each subscriber buffers up to 1,024 unread updates; when full, older `sent`/`delivered`/`read`/`played` receipts are evicted before any `failed` update.
+- **Correlating with `space.send()`**: For single-part sends, `update.id` matches the `wamid` returned on `sent.id`. `update.recipientId` is always digits-only without a leading `+` (normalize `space.id` if you passed a `+` prefix to `space.create()`). Multi-part non-captionable `group()` sends currently return only the first part's `wamid`.
+- **Standalone package installs**: If you install `@spectrum-ts/whatsapp-business` directly instead of the `spectrum-ts` metapackage, upgrade `@spectrum-ts/core` to `>= 12.18.0` alongside it.

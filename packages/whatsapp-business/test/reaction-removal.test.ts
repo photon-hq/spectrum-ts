@@ -11,7 +11,7 @@ import type { WhatsAppMessage } from "@/types";
 // stream pump and killed the project's entire messages stream (2026-07-16
 // production incident).
 const fakeClient = (inbounds: unknown[]): WhatsAppClient => {
-  const filtered = {
+  const stream = {
     async *[Symbol.asyncIterator]() {
       for (const inbound of inbounds) {
         yield { type: "message", message: inbound };
@@ -20,7 +20,7 @@ const fakeClient = (inbounds: unknown[]): WhatsAppClient => {
     close: async () => undefined,
   };
   return {
-    events: { subscribe: () => ({ filter: () => filtered }) },
+    events: { subscribe: () => stream },
   } as unknown as WhatsAppClient;
 };
 

@@ -45,6 +45,8 @@ import { addLineObserver, lineKey } from "./lines";
 import { pollOptionId, pollToInteractive } from "./poll";
 import type { WhatsAppClients, WhatsAppMessage } from "./types";
 
+const streamLog = createLogger("spectrum.whatsapp.stream");
+
 // v1 routes outbound traffic to the first line. When multi-line send becomes a
 // requirement, extend spaceSchema with an optional `line` (phoneNumberId) and
 // pick the matching client here.
@@ -70,6 +72,18 @@ const toRecord = (
   space: { id: spaceId },
   timestamp: new Date(),
 });
+
+// A business-scoped user ID starts with a two-letter country code and a dot,
+// e.g. "US.13491208655302741918"; a phone number is digits. Meta validates
+// the rest.
+const BUSINESS_SCOPED_USER_ID = /^[A-Z]{2}\./;
+
+// Meta takes a phone number as `to` and a business-scoped user ID, the id of
+// a user whose phone number it doesn't share, as `recipient`.
+const addressOf = (spaceId: string): { to: string } | { recipient: string } =>
+  BUSINESS_SCOPED_USER_ID.test(spaceId)
+    ? { recipient: spaceId }
+    : { to: spaceId };
 
 const MAX_POLL_CACHE_SIZE = 1000;
 const OPTION_ID_PREFIX = "opt_";
@@ -334,6 +348,19 @@ const waContactToSpectrum = (card: ContactCard): Content => {
   return asContact(input);
 };
 
+// The user who sent an inbound message: their phone number or, when Meta
+// doesn't share it (a user with a WhatsApp username), their business-scoped
+// user ID.
+const senderId = (msg: InboundMessage): string =>
+  msg.from || msg.fromUserId || "";
+
+const senderOf = (
+  msg: InboundMessage
+): { id: string; businessScopedUserId?: string } =>
+  msg.fromUserId
+    ? { id: senderId(msg), businessScopedUserId: msg.fromUserId }
+    : { id: senderId(msg) };
+
 // Inbound group items are raw provider records that core's
 // wrapProviderMessage inflates into full Messages. They must carry
 // sender/space/timestamp — cloud webhook delivery serializes those per item
@@ -342,14 +369,16 @@ const groupItem = (
   msg: InboundMessage,
   index: number,
   content: Content
-): SpectrumMessage =>
-  ({
+): SpectrumMessage => {
+  const sender = senderOf(msg);
+  return {
     id: `${msg.id}:${index}`,
     content,
-    sender: { id: msg.from },
-    space: { id: msg.from },
+    sender,
+    space: { id: sender.id },
     timestamp: msg.timestamp,
-  }) as unknown as SpectrumMessage;
+  } as unknown as SpectrumMessage;
+};
 
 // Group items and multi-contact parts carry synthetic ids (`<wamid>:<index>`,
 // cf. toMessages) that the Cloud API doesn't know. Strip the suffix so
@@ -361,9 +390,19 @@ const toMessages = (
   client: WhatsAppClient,
   msg: InboundMessage
 ): WhatsAppMessage[] => {
+  // A text message can arrive with an empty body. There is nothing to
+  // deliver, and asText rejects "", so skip it here instead of letting it
+  // trip the unmappable-event guard in clientStream.
+  if (msg.content.type === "text" && !msg.content.body) {
+    streamLog.info("skipping empty whatsapp text message", {
+      "spectrum.whatsapp.message_id": msg.id,
+    });
+    return [];
+  }
+  const sender = senderOf(msg);
   const base = {
-    sender: { id: msg.from },
-    space: { id: msg.from },
+    sender,
+    space: { id: sender.id },
     timestamp: msg.timestamp,
   };
   if (msg.content.type === "contacts") {
@@ -393,8 +432,9 @@ const mapReactionContent = (
   reaction: { messageId: string; emoji: string }
 ): Content => {
   const reactedId = reaction.messageId;
+  const from = senderId(msg);
   if (!reaction.emoji) {
-    const cached = getCachedReaction(client, reactedId, msg.from);
+    const cached = getCachedReaction(client, reactedId, from);
     const removedReaction = cached
       ? {
           id: cached.id,
@@ -406,7 +446,7 @@ const mapReactionContent = (
           }),
         }
       : {
-          id: `${reactedId}:reaction:${msg.from}`,
+          id: `${reactedId}:reaction:${from}`,
           content: asCustom({
             whatsapp_type: "reaction-removed",
             messageId: reactedId,
@@ -418,7 +458,7 @@ const mapReactionContent = (
     });
   }
   // Remember the add so a later removal can report which emoji left.
-  cacheReaction(client, reactedId, msg.from, {
+  cacheReaction(client, reactedId, from, {
     id: msg.id,
     emoji: reaction.emoji,
   });
@@ -654,8 +694,6 @@ const contactToWa = (contact: Contact): ContactCardInput => {
   return card;
 };
 
-const streamLog = createLogger("spectrum.whatsapp.stream");
-
 const clientStream = (
   client: WhatsAppClient
 ): ManagedStream<WhatsAppMessage> => {
@@ -799,7 +837,7 @@ const sendGroupParts = async (
     // send as a caption-text pair together, goes out as 1 obj.
     return toRecord(
       await client.messages.send({
-        to: spaceId,
+        ...addressOf(spaceId),
         ...(replyTo === undefined ? {} : { replyTo }),
         [mediaType]: mediaPayload,
       } as Parameters<typeof client.messages.send>[0]),
@@ -956,7 +994,7 @@ export const send = async (
   if (isWhatsAppTemplate(content)) {
     return toRecord(
       await primary(clients).messages.send({
-        to: spaceId,
+        ...addressOf(spaceId),
         template: toTemplateInput(content),
       }),
       spaceId,
@@ -993,7 +1031,7 @@ export const send = async (
       throw UnsupportedError.content(content.type);
     }
     await primary(clients).messages.send({
-      to: spaceId,
+      ...addressOf(spaceId),
       reaction: {
         messageId: parentWamid(unsent.target.id),
         emoji: "",
@@ -1005,7 +1043,10 @@ export const send = async (
   switch (content.type) {
     case "text":
       return toRecord(
-        await client.messages.send({ to: spaceId, text: content.text }),
+        await client.messages.send({
+          ...addressOf(spaceId),
+          text: content.text,
+        }),
         spaceId,
         content
       );
@@ -1022,7 +1063,7 @@ export const send = async (
           : { id: mediaId };
       return toRecord(
         await client.messages.send({
-          to: spaceId,
+          ...addressOf(spaceId),
           [mediaType]: mediaPayload,
         } as Parameters<typeof client.messages.send>[0]),
         spaceId,
@@ -1032,7 +1073,7 @@ export const send = async (
     case "contact":
       return toRecord(
         await client.messages.send({
-          to: spaceId,
+          ...addressOf(spaceId),
           contacts: [contactToWa(content)],
         }),
         spaceId,
@@ -1046,7 +1087,7 @@ export const send = async (
       });
       return toRecord(
         await client.messages.send({
-          to: spaceId,
+          ...addressOf(spaceId),
           audio: { id: mediaId },
         } as Parameters<typeof client.messages.send>[0]),
         spaceId,
@@ -1055,7 +1096,7 @@ export const send = async (
     }
     case "poll": {
       const result = await client.messages.send({
-        to: spaceId,
+        ...addressOf(spaceId),
         interactive: pollToInteractive(content),
       });
       cachePoll(client, result.messageId, content);
@@ -1066,7 +1107,7 @@ export const send = async (
       // metadata; previewUrl opts in (falls back to a plain link on failure).
       return toRecord(
         await client.messages.send({
-          to: spaceId,
+          ...addressOf(spaceId),
           text: { body: content.url, previewUrl: true },
         }),
         spaceId,
@@ -1076,7 +1117,7 @@ export const send = async (
       // No mini-app surface on WhatsApp — send the URL with a link preview.
       return toRecord(
         await client.messages.send({
-          to: spaceId,
+          ...addressOf(spaceId),
           text: { body: await content.url(), previewUrl: true },
         }),
         spaceId,
@@ -1097,7 +1138,7 @@ const reactToMessage = async (
   // The Cloud API returns a real message id for reaction sends, so the
   // record carries a genuine handle (usable by a future unsend).
   const result = await primary(clients).messages.send({
-    to: spaceId,
+    ...addressOf(spaceId),
     reaction: {
       messageId: parentWamid(content.target.id),
       emoji: content.emoji,
@@ -1116,7 +1157,7 @@ export const replyToMessage = async (
   if (isWhatsAppTemplate(content)) {
     return toRecord(
       await client.messages.send({
-        to: spaceId,
+        ...addressOf(spaceId),
         replyTo: messageId,
         template: toTemplateInput(content),
       }),
@@ -1128,7 +1169,7 @@ export const replyToMessage = async (
     case "text":
       return toRecord(
         await client.messages.send({
-          to: spaceId,
+          ...addressOf(spaceId),
           replyTo: messageId,
           text: content.text,
         }),
@@ -1148,7 +1189,7 @@ export const replyToMessage = async (
           : { id: mediaId };
       return toRecord(
         await client.messages.send({
-          to: spaceId,
+          ...addressOf(spaceId),
           replyTo: messageId,
           [mediaType]: mediaPayload,
         } as Parameters<typeof client.messages.send>[0]),
@@ -1159,7 +1200,7 @@ export const replyToMessage = async (
     case "contact":
       return toRecord(
         await client.messages.send({
-          to: spaceId,
+          ...addressOf(spaceId),
           replyTo: messageId,
           contacts: [contactToWa(content)],
         }),
@@ -1174,7 +1215,7 @@ export const replyToMessage = async (
       });
       return toRecord(
         await client.messages.send({
-          to: spaceId,
+          ...addressOf(spaceId),
           replyTo: messageId,
           audio: { id: mediaId },
         } as Parameters<typeof client.messages.send>[0]),
@@ -1184,7 +1225,7 @@ export const replyToMessage = async (
     }
     case "poll": {
       const result = await client.messages.send({
-        to: spaceId,
+        ...addressOf(spaceId),
         replyTo: messageId,
         interactive: pollToInteractive(content),
       });
@@ -1196,7 +1237,7 @@ export const replyToMessage = async (
       // metadata; previewUrl opts in (falls back to a plain link on failure).
       return toRecord(
         await client.messages.send({
-          to: spaceId,
+          ...addressOf(spaceId),
           replyTo: messageId,
           text: { body: content.url, previewUrl: true },
         }),
@@ -1207,7 +1248,7 @@ export const replyToMessage = async (
       // No mini-app surface on WhatsApp — send the URL with a link preview.
       return toRecord(
         await client.messages.send({
-          to: spaceId,
+          ...addressOf(spaceId),
           replyTo: messageId,
           text: { body: await content.url(), previewUrl: true },
         }),

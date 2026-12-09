@@ -45,6 +45,8 @@ import { addLineObserver, lineKey } from "./lines";
 import { pollOptionId, pollToInteractive } from "./poll";
 import type { WhatsAppClients, WhatsAppMessage } from "./types";
 
+const streamLog = createLogger("spectrum.whatsapp.stream");
+
 // v1 routes outbound traffic to the first line. When multi-line send becomes a
 // requirement, extend spaceSchema with an optional `line` (phoneNumberId) and
 // pick the matching client here.
@@ -388,6 +390,15 @@ const toMessages = (
   client: WhatsAppClient,
   msg: InboundMessage
 ): WhatsAppMessage[] => {
+  // A text message can arrive with an empty body. There is nothing to
+  // deliver, and asText rejects "", so skip it here instead of letting it
+  // trip the unmappable-event guard in clientStream.
+  if (msg.content.type === "text" && !msg.content.body) {
+    streamLog.info("skipping empty whatsapp text message", {
+      "spectrum.whatsapp.message_id": msg.id,
+    });
+    return [];
+  }
   const sender = senderOf(msg);
   const base = {
     sender,
@@ -682,8 +693,6 @@ const contactToWa = (contact: Contact): ContactCardInput => {
   };
   return card;
 };
-
-const streamLog = createLogger("spectrum.whatsapp.stream");
 
 const clientStream = (
   client: WhatsAppClient

@@ -10,6 +10,7 @@ import {
 } from "@photon-ai/advanced-imessage/grpc";
 import { sanitizePhone } from "@photon-ai/otel";
 import {
+  type CursorStore,
   type ManagedStream,
   mergeStreams,
   type ProjectData,
@@ -26,6 +27,7 @@ import { getCloudRecover } from "../auth";
 import { getMessageCache, getPollCache, type PollCache } from "../cache";
 import { addLineObserver, lineKey } from "../lines";
 import {
+  type IMessageCursorGapHandler,
   type IMessageHeartbeat,
   type IMessageHeartbeatHandler,
   type IMessageMessage,
@@ -37,6 +39,13 @@ import {
   type ContactShareTracker,
   getContactShareTracker,
 } from "./contact-share";
+import {
+  createLineWatermark,
+  cursorStreamOptions,
+  type IMessageCursorOptions,
+  type LineWatermark,
+  toResumeAfter,
+} from "./cursor";
 import {
   groupEventActor,
   groupEventMessageId,
@@ -263,15 +272,18 @@ const toGroupItem = async (
   };
 };
 
+type CatchUpCompleteEvent = Extract<CatchUpEvent, { type: "catchup.complete" }>;
+
 const toCatchUpCompleteItem = (
-  event: Extract<CatchUpEvent, { type: "catchup.complete" }>
+  event: CatchUpCompleteEvent
 ): ResumableStreamItem<IMessageMessage> => ({
-  cursor: String(event.headSequence),
+  // Never persist cursor "0" for an empty line — CatchUpEvents(0) replays the
+  // entire retained event log.
+  cursor: event.headSequence > 0 ? String(event.headSequence) : undefined,
   id: `${event.type}:${event.headSequence}`,
   values: [],
 });
 
-type CatchUpCompleteEvent = Extract<CatchUpEvent, { type: "catchup.complete" }>;
 type MessageCatchUpEvent = MessageEvent | CatchUpCompleteEvent;
 type PollCatchUpEvent = PollEvent | CatchUpCompleteEvent;
 type GroupCatchUpEvent = GroupEvent | CatchUpCompleteEvent;
@@ -296,33 +308,39 @@ const isPollEvent = (event: CatchUpEvent): event is PollEvent =>
 const isGroupEvent = (event: CatchUpEvent): event is GroupEvent =>
   event.type === "group.changed";
 
-async function* catchUpEvents<T extends MessageEvent | PollEvent | GroupEvent>(
+const catchUpEvents = <T extends MessageEvent | PollEvent | GroupEvent>(
   client: AdvancedIMessage,
   cursor: string,
   isWanted: (event: CatchUpEvent) => event is T
-): AsyncGenerator<T | CatchUpCompleteEvent> {
-  const since = toResumeAfter(cursor);
-  if (since === undefined) {
-    return;
-  }
-
-  for await (const event of client.events.catchUp(since)) {
-    if (event.type === "catchup.complete") {
-      yield event;
+): CloseableAsyncIterable<T | CatchUpCompleteEvent> => {
+  let activeSource: CloseableAsyncIterable<CatchUpEvent> | undefined;
+  const close = async (): Promise<void> => {
+    await activeSource?.close?.();
+  };
+  const generator = (async function* () {
+    const since = toResumeAfter(cursor);
+    if (since === undefined) {
       return;
     }
-    if (isWanted(event)) {
-      yield event;
+    const source = client.events.catchUp(
+      since
+    ) as CloseableAsyncIterable<CatchUpEvent>;
+    activeSource = source;
+    try {
+      for await (const event of source) {
+        if (event.type === "catchup.complete") {
+          yield event;
+          return;
+        }
+        if (isWanted(event)) {
+          yield event;
+        }
+      }
+    } finally {
+      await close();
     }
-  }
-}
-
-const toResumeAfter = (cursor: string | undefined): number | undefined => {
-  if (!cursor) {
-    return;
-  }
-  const sequence = Number(cursor);
-  return Number.isSafeInteger(sequence) && sequence >= 0 ? sequence : undefined;
+  })();
+  return Object.assign(generator, { close });
 };
 
 async function* afterCursor(
@@ -344,10 +362,13 @@ async function* afterCursor(
 }
 
 interface SubscriptionContext {
+  cursorStore: CursorStore | undefined;
   lineId: string;
+  onCursorGap: IMessageCursorGapHandler | undefined;
   onHeartbeat: IMessageHeartbeatHandler | undefined;
   phone: string;
   projectId: string | undefined;
+  watermark: LineWatermark | undefined;
 }
 
 const reportHeartbeatError = (error: unknown): void => {
@@ -423,6 +444,7 @@ const messageStream = (
   recover?: () => Promise<void>
 ): ManagedStream<IMessageMessage> =>
   resumableOrderedStream<MessageEvent, MessageCatchUpEvent, IMessageMessage>({
+    ...cursorStreamOptions("messages", context),
     eventDiagnosticAttrs,
     fetchMissed: (cursor) => catchUpEvents(client, cursor, isMessageEvent),
     isCursorRejectedError: isCursorRejectedIMessageError,
@@ -462,6 +484,7 @@ const pollStream = (
   recover?: () => Promise<void>
 ): ManagedStream<IMessageMessage> =>
   resumableOrderedStream<PollEvent, PollCatchUpEvent, IMessageMessage>({
+    ...cursorStreamOptions("polls", context),
     eventDiagnosticAttrs,
     fetchMissed: (cursor) => catchUpEvents(client, cursor, isPollEvent),
     isCursorRejectedError: isCursorRejectedIMessageError,
@@ -497,6 +520,7 @@ const groupStream = (
   recover?: () => Promise<void>
 ): ManagedStream<IMessageMessage> =>
   resumableOrderedStream<GroupEvent, GroupCatchUpEvent, IMessageMessage>({
+    ...cursorStreamOptions("groups", context),
     eventDiagnosticAttrs,
     fetchMissed: (cursor) => catchUpEvents(client, cursor, isGroupEvent),
     isCursorRejectedError: isCursorRejectedIMessageError,
@@ -536,7 +560,18 @@ const clientStream = (
     streams.push(groupStream(client, phone, context, recover));
   }
 
-  return mergeStreams(streams);
+  const merged = mergeStreams(streams);
+  const watermark = context.watermark;
+  if (!watermark) {
+    return merged;
+  }
+  const closeMerged = merged.close.bind(merged);
+  return Object.assign(merged, {
+    close: async (): Promise<void> => {
+      watermark.dispose();
+      await closeMerged();
+    },
+  });
 };
 
 const shareWhenProfileSynced = (
@@ -584,7 +619,8 @@ export const messages = (
   clients: RemoteClient[],
   projectConfig?: ProjectData | undefined,
   profileSyncGate?: ProfileSyncGate | undefined,
-  onHeartbeat?: IMessageHeartbeatHandler
+  onHeartbeat?: IMessageHeartbeatHandler,
+  cursorOptions?: IMessageCursorOptions
 ): ManagedStream<IMessageMessage> => {
   const pollCache = getPollCache(clients);
   // Direct callers retain the initialization-snapshot behavior. Cloud-backed
@@ -605,16 +641,22 @@ export const messages = (
       staticShareEnabled || profileSyncGate
         ? getContactShareTracker(entry.client)
         : undefined;
+    const watermark = cursorOptions?.cursorStore
+      ? createLineWatermark()
+      : undefined;
     return clientStream(
       entry.client,
       pollCache,
       entry.phone,
       includeGroupEvents,
       {
+        cursorStore: cursorOptions?.cursorStore,
+        onCursorGap: cursorOptions?.onCursorGap,
         onHeartbeat,
         projectId: projectConfig?.id,
         lineId: lineKey(entry),
         phone: entry.phone,
+        watermark,
       },
       tracker ? contactShareHandler(tracker, profileSyncGate) : undefined,
       recover

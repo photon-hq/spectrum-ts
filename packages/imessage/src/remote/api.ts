@@ -24,6 +24,7 @@ import type {
 import { getIcon as getRemoteIcon, setIcon as setRemoteIcon } from "./avatar";
 import { setBackground as setRemoteBackground } from "./background";
 import { shareContactCard as shareRemoteContactCard } from "./contact-card";
+import type { IMessageCursorOptions } from "./cursor";
 import {
   sendCustomizedMiniApp as sendRemoteCustomizedMiniApp,
   updateCustomizedMiniApp as updateRemoteCustomizedMiniApp,
@@ -63,9 +64,16 @@ export const messages = (
   clients: RemoteClient[],
   projectConfig: ProjectData | undefined,
   profileSyncGate?: ProfileSyncGate | undefined,
-  onHeartbeat?: IMessageHeartbeatHandler
+  onHeartbeat?: IMessageHeartbeatHandler,
+  cursorOptions?: IMessageCursorOptions
 ): ManagedStream<IMessageMessage> =>
-  remoteMessages(clients, projectConfig, profileSyncGate, onHeartbeat);
+  remoteMessages(
+    clients,
+    projectConfig,
+    profileSyncGate,
+    onHeartbeat,
+    cursorOptions
+  );
 
 export const setBackground = async (
   remote: AdvancedIMessage,

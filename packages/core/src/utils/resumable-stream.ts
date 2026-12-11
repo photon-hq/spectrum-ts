@@ -47,7 +47,7 @@ export interface ResumableOrderedStreamOptions<TLive, TMissed, TOutput> {
   fetchMissed: (
     cursor: string,
     options: FetchMissedOptions
-  ) => AsyncIterable<TMissed>;
+  ) => CloseableAsyncIterable<TMissed>;
   initialRetryDelayMs?: number;
   /**
    * Recognizes a `fetchMissed` failure that means the server rejected the
@@ -122,6 +122,8 @@ const closeIterable = async <T>(
 };
 
 const ignoreCleanupError = () => undefined;
+
+const MISSED_CANCELLED = Symbol("missed-cancelled");
 
 // A recover hook (e.g. an auth-token re-mint) that never settles must not
 // freeze the reconnect loop or leave close() waiting on the pump forever. Cap
@@ -218,6 +220,8 @@ export const resumableOrderedStream = <TLive, TMissed, TOutput>(
     const cursorConfig = options.cursor;
 
     let activeLive: CloseableAsyncIterable<TLive> | undefined;
+    let activeMissed: CloseableAsyncIterable<TMissed> | undefined;
+    let cancelMissed: (() => void) | undefined;
     let closed = false;
     let failedAttempts = 0;
     let inHealthyLive = false;
@@ -310,7 +314,9 @@ export const resumableOrderedStream = <TLive, TMissed, TOutput>(
       }
       persistence?.save(cursor);
       try {
-        cursorConfig?.onAdvance?.(cursor);
+        Promise.resolve(cursorConfig?.onAdvance?.(cursor)).catch(
+          ignoreCleanupError
+        );
       } catch {
         // Observer errors must not disrupt delivery.
       }
@@ -332,7 +338,9 @@ export const resumableOrderedStream = <TLive, TMissed, TOutput>(
       }
       isIdleReported = nextIdle;
       try {
-        cursorConfig?.onIdleState?.(nextIdle, idleControl);
+        Promise.resolve(
+          cursorConfig?.onIdleState?.(nextIdle, idleControl)
+        ).catch(ignoreCleanupError);
       } catch {
         // Coordinator errors must not disrupt delivery.
       }
@@ -655,27 +663,45 @@ export const resumableOrderedStream = <TLive, TMissed, TOutput>(
       getLiveError: () => unknown,
       live: CloseableAsyncIterable<TLive>
     ) => {
-      const missed = throwOnCursorRejection(
-        options.fetchMissed(cursor, { limit: catchUpPageSize }),
-        cursor,
-        isCursorRejected
-      );
-      for await (const event of missed) {
-        if (closed) {
-          return;
+      const source = options.fetchMissed(cursor, { limit: catchUpPageSize });
+      activeMissed = source;
+      const missed = throwOnCursorRejection(source, cursor, isCursorRejected);
+      const iter = missed[Symbol.asyncIterator]();
+      const cancelled = new Promise<typeof MISSED_CANCELLED>((resolve) => {
+        cancelMissed = () => resolve(MISSED_CANCELLED);
+      });
+      try {
+        while (!closed) {
+          const nextStep = iter.next();
+          nextStep.catch(ignoreCleanupError);
+          const step = await Promise.race([nextStep, cancelled]);
+          if (closed || step === MISSED_CANCELLED) {
+            return;
+          }
+          if (step.done) {
+            break;
+          }
+          throwLiveError(getLiveError());
+          await processItem(
+            () => options.processMissed(step.value),
+            false,
+            false,
+            diagnosticAttrs(live, step.value, "catch-up")
+          );
         }
         throwLiveError(getLiveError());
-        await processItem(
-          () => options.processMissed(event),
-          false,
-          false,
-          diagnosticAttrs(live, event, "catch-up")
-        );
+      } finally {
+        cancelMissed = undefined;
+        if (activeMissed === source) {
+          activeMissed = undefined;
+        }
+        await closeIterable(source).catch(ignoreCleanupError);
         if (closed) {
-          return;
+          iter.return(undefined).catch(ignoreCleanupError);
+        } else {
+          await iter.return(undefined).catch(ignoreCleanupError);
         }
       }
-      throwLiveError(getLiveError());
     };
 
     const flushLiveBuffer = async (
@@ -809,8 +835,12 @@ export const resumableOrderedStream = <TLive, TMissed, TOutput>(
       clearTimeout(pendingTimer);
       pendingTimer = undefined;
       persistence?.cancelLoad();
+      cancelMissed?.();
       cancelSleep();
-      await closeIterable(activeLive);
+      await Promise.all([
+        closeIterable(activeLive).catch(ignoreCleanupError),
+        closeIterable(activeMissed).catch(ignoreCleanupError),
+      ]);
       await pump.catch(ignoreCleanupError);
       await persistence?.flush(lastCursor);
     };

@@ -123,4 +123,25 @@ describe("fileCursorStore", () => {
 
     expect(await fileCursorStore(path).get("k")).toBe("10");
   });
+
+  it("preserves keys across concurrent fileCursorStore instances targeting the same file", async () => {
+    const dir = await makeTempDir();
+    const path = join(dir, "shared-cursors.json");
+
+    const storeA = fileCursorStore(path);
+    const storeB = fileCursorStore(path);
+    await Promise.all([
+      storeA.set("stream-a", "10"),
+      storeB.set("stream-b", "20"),
+    ]);
+
+    const raw = JSON.parse(await readFile(path, "utf8")) as Record<
+      string,
+      string
+    >;
+    expect(raw).toEqual({
+      "stream-a": "10",
+      "stream-b": "20",
+    });
+  });
 });

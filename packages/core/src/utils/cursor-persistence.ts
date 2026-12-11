@@ -216,6 +216,9 @@ export const createCursorPersistence = (
     }
     activeWork = runLoop().finally(() => {
       activeWork = undefined;
+      if (desiredOp.kind !== "none" && !throttleTimer) {
+        pump();
+      }
     });
   };
 

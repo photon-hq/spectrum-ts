@@ -308,26 +308,40 @@ const isPollEvent = (event: CatchUpEvent): event is PollEvent =>
 const isGroupEvent = (event: CatchUpEvent): event is GroupEvent =>
   event.type === "group.changed";
 
-async function* catchUpEvents<T extends MessageEvent | PollEvent | GroupEvent>(
+const catchUpEvents = <T extends MessageEvent | PollEvent | GroupEvent>(
   client: AdvancedIMessage,
   cursor: string,
   isWanted: (event: CatchUpEvent) => event is T
-): AsyncGenerator<T | CatchUpCompleteEvent> {
-  const since = toResumeAfter(cursor);
-  if (since === undefined) {
-    return;
-  }
-
-  for await (const event of client.events.catchUp(since)) {
-    if (event.type === "catchup.complete") {
-      yield event;
+): CloseableAsyncIterable<T | CatchUpCompleteEvent> => {
+  let activeSource: CloseableAsyncIterable<CatchUpEvent> | undefined;
+  const close = async (): Promise<void> => {
+    await activeSource?.close?.();
+  };
+  const generator = (async function* () {
+    const since = toResumeAfter(cursor);
+    if (since === undefined) {
       return;
     }
-    if (isWanted(event)) {
-      yield event;
+    const source = client.events.catchUp(
+      since
+    ) as CloseableAsyncIterable<CatchUpEvent>;
+    activeSource = source;
+    try {
+      for await (const event of source) {
+        if (event.type === "catchup.complete") {
+          yield event;
+          return;
+        }
+        if (isWanted(event)) {
+          yield event;
+        }
+      }
+    } finally {
+      await close();
     }
-  }
-}
+  })();
+  return Object.assign(generator, { close });
+};
 
 async function* afterCursor(
   stream: CloseableAsyncIterable<MessageEvent | PollEvent | GroupEvent>,

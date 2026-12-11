@@ -45,7 +45,8 @@ export type IMessageHeartbeatHandler = (
 /**
  * Reported when the server rejects a resume cursor (for example, because the
  * process was offline past the server's event retention window). The provider
- * clears the rejected cursor from `cursorStore` and resumes live.
+ * deletes the rejected cursor when `cursorStore.delete` is implemented and
+ * resumes live.
  */
 export interface IMessageCursorGap {
   readonly cursor: string;

@@ -721,7 +721,7 @@ describe("resumableOrderedStream", () => {
       live: () => liveSession([item("3", "after-timeout")], "pending"),
     });
     await waitUntil(() => fxHung.received.includes("after-timeout"));
-    await withinMs(fxHung.close(), 500);
+    expect(await withinMs(fxHung.close(), 500)).toBe("resolved");
     expect(await fxHung.ended).toBe("done");
 
     // 4. close() while initial load is pending settles immediately (does not wait for loadTimeoutMs).
@@ -738,8 +738,30 @@ describe("resumableOrderedStream", () => {
       live: () => liveSession([], "pending"),
     });
     await flush();
-    await withinMs(fxCancel.close(), 500);
+    expect(await withinMs(fxCancel.close(), 500)).toBe("resolved");
     expect(await fxCancel.ended).toBe("done");
+
+    // 5. close() while startup catch-up is hung cancels immediately and does not hang shutdown.
+    let missedClosed = false;
+    const fxHungMissed = buildStream({
+      cursor: {
+        key: "k",
+        store: { get: () => "50", set: () => undefined },
+      },
+      fetchMissed: () => ({
+        [Symbol.asyncIterator]: () => ({
+          next: () => new Promise<IteratorResult<Item>>(() => {}),
+        }),
+        close: () => {
+          missedClosed = true;
+        },
+      }),
+      live: () => liveSession([], "pending"),
+    });
+    await waitUntil(() => fxHungMissed.fetchCalls.length === 1);
+    expect(await withinMs(fxHungMissed.close(), 500)).toBe("resolved");
+    expect(await fxHungMissed.ended).toBe("done");
+    expect(missedClosed).toBe(true);
   });
 
   it("throttles high-traffic cursor writes with leading+trailing coalescing and flushes final cursor immediately on close", async () => {
@@ -766,7 +788,7 @@ describe("resumableOrderedStream", () => {
     expect(writes[0]).toBe("1");
 
     // close() cancels the throttle timer and flushes the final cursor immediately.
-    await withinMs(fx.close(), 200);
+    expect(await withinMs(fx.close(), 200)).toBe("resolved");
     expect(await fx.ended).toBe("done");
     expect(writes.at(-1)).toBe("1000");
   });

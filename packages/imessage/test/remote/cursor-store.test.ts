@@ -42,6 +42,7 @@ const makeTempDir = async (): Promise<string> => {
 afterEach(async () => {
   vi.mocked(createGrpcClient).mockReset();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   stubCloud();
   await Promise.all(
     tempDirs.splice(0).map((dir) => rm(dir, { force: true, recursive: true }))
@@ -302,6 +303,8 @@ describe("iMessage cursorStore persistence", () => {
   });
 
   it("uses deterministic keys across restarts for explicit clients without projectId", async () => {
+    vi.stubEnv("SPECTRUM_PROJECT_ID", undefined);
+    vi.stubEnv("SPECTRUM_PROJECT_SECRET", undefined);
     const { data, store } = memoryStore();
 
     const first = makeClient("+15550123");

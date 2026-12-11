@@ -70,7 +70,7 @@ imessage.config({
 
 - **Graceful shutdown:** Call `await app.stop()` on `SIGTERM`/`SIGINT` so the final cursor is flushed before exit.
 - **Rolling deploys:** If old and new instances overlap briefly, deduplicate inbound handling by `message.id`.
-- **Expired cursors:** If the server rejects an expired cursor, the SDK deletes it from `cursorStore`, notifies the optional `onCursorGap(gap)` callback, and resumes live.
+- **Expired cursors:** If the server rejects an expired cursor, the SDK deletes it when `cursorStore.delete` is implemented (recommended; otherwise it stays stored until overwritten by a newer event), notifies the optional `onCursorGap(gap)` callback, and resumes live.
 
 ## Observing live heartbeats
 

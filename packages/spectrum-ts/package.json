@@ -72,7 +72,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@spectrum-ts/core": "12.16.0",
+    "@spectrum-ts/core": "12.18.0",
     "@spectrum-ts/imessage": "12.16.0",
     "@spectrum-ts/slack": "12.16.0",
     "@spectrum-ts/telegram": "12.16.0",

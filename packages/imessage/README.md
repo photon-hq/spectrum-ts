@@ -31,6 +31,47 @@ await space.send(nativeContactCard());
 await space.shareContactCard();
 ```
 
+## Resuming across restarts
+
+By default, iMessage keeps its stream position in memory: messages that arrive while every process is offline (during a deploy, restart, or crash) are skipped when the next process starts.
+
+Pass `cursorStore` to `imessage.config()` to persist stream cursors and automatically replay missed events on startup across both Shared and Dedicated (multi-line) modes.
+
+**Production (Redis / database):**
+
+```ts
+import { Spectrum } from "spectrum-ts";
+import { imessage } from "@spectrum-ts/imessage";
+
+const app = await Spectrum({
+  projectId: process.env.PROJECT_ID,
+  projectSecret: process.env.PROJECT_SECRET,
+  providers: [
+    imessage.config({
+      cursorStore: {
+        get: (key) => redis.get(`spectrum:${key}`),
+        set: (key, cursor) => redis.set(`spectrum:${key}`, cursor),
+        delete: (key) => redis.del(`spectrum:${key}`),
+      },
+    }),
+  ],
+});
+```
+
+**Single process (local file):**
+
+```ts
+import { fileCursorStore, imessage } from "@spectrum-ts/imessage";
+
+imessage.config({
+  cursorStore: fileCursorStore("./.spectrum-cursors.json"),
+});
+```
+
+- **Graceful shutdown:** Call `await app.stop()` on `SIGTERM`/`SIGINT` so the final cursor is flushed before exit.
+- **Rolling deploys:** If old and new instances overlap briefly, deduplicate inbound handling by `message.id`.
+- **Expired cursors:** If the server rejects an expired cursor, the SDK deletes it from `cursorStore`, notifies the optional `onCursorGap(gap)` callback, and resumes live.
+
 ## Observing live heartbeats
 
 Set the optional `onHeartbeat` observer on the remote iMessage provider:

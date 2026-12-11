@@ -123,6 +123,7 @@ export type {
   TokenData,
 } from "./utils/cloud";
 export { cloud, SpectrumCloudError } from "./utils/cloud";
+export { type CursorStore, fileCursorStore } from "./utils/cursor-store";
 export {
   SpectrumStartupCleanupError,
   UnsupportedError,

@@ -1,4 +1,11 @@
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -142,6 +149,38 @@ describe("fileCursorStore", () => {
     expect(raw).toEqual({
       "stream-a": "10",
       "stream-b": "20",
+    });
+  });
+
+  it("aborts flush on non-ENOENT read error without wiping existing keys and retries cleanly", async () => {
+    if (process.getuid?.() === 0) {
+      return;
+    }
+    const dir = await makeTempDir();
+    const path = join(dir, "protected-cursors.json");
+    await writeFile(path, JSON.stringify({ a: "1", b: "2" }), "utf8");
+
+    const store = fileCursorStore(path);
+    expect(await store.get("a")).toBe("1");
+
+    await chmod(path, 0o200);
+    try {
+      await expect(store.set("a", "3")).rejects.toThrow();
+    } finally {
+      await chmod(path, 0o600);
+    }
+
+    // Existing file must be intact (key "b" not wiped).
+    expect(JSON.parse(await readFile(path, "utf8"))).toEqual({
+      a: "1",
+      b: "2",
+    });
+
+    // Once readable again, retrying flushes the preserved update alongside "b".
+    await store.set("a", "3");
+    expect(JSON.parse(await readFile(path, "utf8"))).toEqual({
+      a: "3",
+      b: "2",
     });
   });
 });

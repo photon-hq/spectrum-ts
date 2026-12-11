@@ -79,20 +79,25 @@ const withPathLock = async <T>(
 };
 
 const readCursorEntries = async (
-  filePath: string
+  filePath: string,
+  throwOnReadError = false
 ): Promise<Map<string, string>> => {
   const entries = new Map<string, string>();
   let raw: string;
   try {
     raw = await readFile(filePath, "utf8");
   } catch (error) {
-    if (!isEnoent(error)) {
-      log.warn(
-        "failed to read cursor store file; starting empty",
-        { "spectrum.cursor_store.path": filePath, ...errorAttrs(error) },
-        error
-      );
+    if (isEnoent(error)) {
+      return entries;
     }
+    if (throwOnReadError) {
+      throw error;
+    }
+    log.warn(
+      "failed to read cursor store file; starting empty",
+      { "spectrum.cursor_store.path": filePath, ...errorAttrs(error) },
+      error
+    );
     return entries;
   }
 
@@ -167,7 +172,7 @@ export const fileCursorStore = (filePath: string): CursorStore => {
     const snapVersions = new Map(keyVersions);
 
     await withPathLock(resolvedPath, async () => {
-      const disk = await readCursorEntries(resolvedPath);
+      const disk = await readCursorEntries(resolvedPath, true);
       for (const [key, value] of snapSets) {
         disk.set(key, value);
       }

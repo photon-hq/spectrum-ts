@@ -320,9 +320,11 @@ const buildClientProxy = (
 interface ResubscribeContext {
   emit: (event: WhatsAppEvent) => Promise<void>;
   getCurrent: () => WhatsAppClient;
+  getCursor: () => string | undefined;
   isClosed: () => boolean;
   options?: SubscribeOptions;
   setActive: (stream: TypedEventStream<WhatsAppEvent> | undefined) => void;
+  setCursor: (cursor: string) => void;
   swapVersion: () => number;
   waitForSwap: (version: number) => Promise<void>;
 }
@@ -349,22 +351,68 @@ const returnIterator = (iterator: AsyncIterator<WhatsAppEvent>): void => {
   iterator.return?.(undefined).catch(ignoreCleanupError);
 };
 
+const subscribeOptionsFor = (
+  ctx: ResubscribeContext
+): SubscribeOptions | undefined => {
+  const cursor = ctx.getCursor();
+  return cursor === undefined ? ctx.options : { ...ctx.options, cursor };
+};
+
+const emitWithCursor = async (
+  ctx: ResubscribeContext,
+  event: WhatsAppEvent
+): Promise<void> => {
+  await ctx.emit(event);
+  if (typeof event.cursor === "string" && event.cursor.length > 0) {
+    ctx.setCursor(event.cursor);
+  }
+};
+
+const nextLiveResult = (
+  ctx: ResubscribeContext,
+  nextPromise: Promise<NextResult>,
+  swapVersion: number
+): Promise<NextResult | { type: "swap" }> =>
+  ctx.swapVersion() === swapVersion
+    ? Promise.race([
+        nextPromise,
+        ctx.waitForSwap(swapVersion).then(() => ({ type: "swap" as const })),
+      ])
+    : Promise.resolve({ type: "swap" as const });
+
+const closeAndSwapResult = (
+  ctx: ResubscribeContext,
+  sub: TypedEventStream<WhatsAppEvent>,
+  iterator: AsyncIterator<WhatsAppEvent>
+): PumpResult => {
+  closeStream(sub);
+  returnIterator(iterator);
+  return ctx.isClosed() ? "closed" : "swap";
+};
+
+// Opens a subscription against the current line client, forwarding the latest
+// seen cursor so `@photon-ai/whatsapp-business`'s resumable reconnect handles
+// initial cursor catch-up, pagination, retries, and deduplication uniformly
+// across both Direct and Cloud modes.
 const pumpOnce = async (ctx: ResubscribeContext): Promise<PumpResult> => {
-  const sub = ctx.getCurrent().events.subscribe(ctx.options);
+  const client = ctx.getCurrent();
+  const sub = client.events.subscribe(subscribeOptionsFor(ctx));
   const iterator = sub[Symbol.asyncIterator]();
   const swapVersion = ctx.swapVersion();
   ctx.setActive(sub);
   try {
     while (!ctx.isClosed()) {
-      const result = await Promise.race([
+      if (ctx.swapVersion() !== swapVersion) {
+        return closeAndSwapResult(ctx, sub, iterator);
+      }
+      const result = await nextLiveResult(
+        ctx,
         settleNext(iterator.next()),
-        ctx.waitForSwap(swapVersion).then(() => ({ type: "swap" as const })),
-      ]);
+        swapVersion
+      );
 
       if (result.type === "swap") {
-        closeStream(sub);
-        returnIterator(iterator);
-        return ctx.isClosed() ? "closed" : "swap";
+        return closeAndSwapResult(ctx, sub, iterator);
       }
 
       if (result.type === "error") {
@@ -372,10 +420,11 @@ const pumpOnce = async (ctx: ResubscribeContext): Promise<PumpResult> => {
       }
 
       if (result.result.done) {
+        closeStream(sub);
         return ctx.isClosed() ? "closed" : "ended";
       }
 
-      await ctx.emit(result.result.value);
+      await emitWithCursor(ctx, result.result.value);
     }
     return "closed";
   } catch (error) {
@@ -396,14 +445,15 @@ const pumpOnce = async (ctx: ResubscribeContext): Promise<PumpResult> => {
 };
 
 // Returns a TypedEventStream that stays open across client swaps: on swap we
-// close the underlying subscription and the worker loop re-subscribes against
-// `state.current`.
+// close the underlying subscription and open a fresh one on `state.current`
+// passing the latest seen cursor.
 const resubscribableStream = (
   state: LineState,
   options?: SubscribeOptions
 ): TypedEventStream<WhatsAppEvent> => {
   let closed = false;
   let active: TypedEventStream<WhatsAppEvent> | undefined;
+  let lastCursor = options?.cursor || undefined;
   let swapVersion = 0;
   let wakeSwap: (() => void) | undefined;
 
@@ -422,10 +472,14 @@ const resubscribableStream = (
     const ctx: ResubscribeContext = {
       emit,
       getCurrent: () => state.current,
+      getCursor: () => lastCursor,
       isClosed: () => closed,
       options,
       setActive: (s) => {
         active = s;
+      },
+      setCursor: (cursor) => {
+        lastCursor = cursor;
       },
       swapVersion: () => swapVersion,
       waitForSwap: (version) => {

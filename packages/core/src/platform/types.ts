@@ -161,6 +161,39 @@ export type EventProducer<
   store: Store;
 }) => AsyncIterable<TPayload>;
 
+/**
+ * Per-subscriber buffering policy for high-volume custom event streams.
+ * Omitting this keeps the channel unbounded (lossless).
+ */
+export interface EventBufferPolicy<TPayload = unknown> {
+  /** Maximum unread events buffered per subscriber before eviction. */
+  readonly maxBuffered: number;
+  /**
+   * Optional predicate marking high-priority events to retain ahead of ordinary
+   * events when the subscriber buffer reaches `maxBuffered`.
+   */
+  readonly preserve?: (value: TPayload) => boolean;
+}
+
+/** Regular platform custom event channel with optional buffering policy. */
+export interface EventChannelConfig<
+  TPayload = unknown,
+  TClient = unknown,
+  TConfig = unknown,
+> {
+  readonly buffer?: EventBufferPolicy<TPayload>;
+  readonly producer: EventProducer<TPayload, TClient, TConfig>;
+}
+
+/** A regular platform custom event declaration: bare producer or configured channel. */
+export type EventChannelDeclaration<
+  TPayload = unknown,
+  TClient = unknown,
+  TConfig = unknown,
+> =
+  | EventProducer<TPayload, TClient, TConfig>
+  | EventChannelConfig<TPayload, TClient, TConfig>;
+
 export type ProviderMessage<
   TSender extends ResolvedUser = ResolvedUser,
   TSpace extends ResolvedSpace = ResolvedSpace,
@@ -223,20 +256,35 @@ export type SchemaMessage<
   MergeSchema<TSpaceSchema, ResolvedSpace>
 >;
 
-// A custom event channel is declared either as a long-lived producer (regular
-// platforms) or — for fusor platforms — as a Zod schema whose inferred type is
-// the channel payload. Check the schema form first (a ZodType is not callable).
+// A custom event channel is declared either as a long-lived producer / channel
+// config (regular platforms) or — for fusor platforms — as a Zod schema whose
+// inferred type is the channel payload. Check the schema form first (a ZodType
+// is not callable).
 type InferEventPayload<T> = T extends z.ZodType
   ? z.infer<T>
-  : T extends (ctx: never) => AsyncIterable<infer P>
+  : T extends { readonly producer: (ctx: never) => AsyncIterable<infer P> }
     ? P
-    : never;
+    : T extends (ctx: never) => AsyncIterable<infer P>
+      ? P
+      : never;
 
 // ---------------------------------------------------------------------------
-// Reserved names — event names that would collide with SpectrumInstance methods
+// Reserved names — event names that would collide with SpectrumInstance members
 // ---------------------------------------------------------------------------
 
-type ReservedNames = "stop" | "send" | "config" | "__internal" | "__providers";
+export type ReservedSpectrumEventNames =
+  | "stop"
+  | "send"
+  | "edit"
+  | "responding"
+  | "webhook"
+  | "messages"
+  | "config"
+  | "then"
+  | "__internal"
+  | "__providers";
+
+type ReservedNames = ReservedSpectrumEventNames;
 
 // ---------------------------------------------------------------------------
 // PlatformDef — the full definition of a platform adapter
@@ -294,15 +342,25 @@ export interface PlatformDef<
     InferSchema<_MessageSchema>
   >,
   _Events extends
-    | (Record<
+    | Record<
         string,
-        // Regular platforms supply a producer; fusor platforms declare a Zod
-        // schema (the channel payload type) and emit via `fusorEvent(...)`. The
-        // schema must produce an object — event payloads are spread with a
-        // `platform` tag, so non-object outputs (e.g. `z.string()`) are invalid.
-        | EventProducer<unknown, _Client, z.infer<_ConfigSchema>>
+        // Regular platforms supply a producer (or `{ producer, buffer }`);
+        // fusor platforms declare a Zod schema (the channel payload type) and
+        // emit via `fusorEvent(...)`. The schema must produce an object — event
+        // payloads are spread with a `platform` tag, so non-object outputs
+        // (e.g. `z.string()`) are invalid.
+        | ((
+            // biome-ignore lint/suspicious/noExplicitAny: structural wildcard for event producer ctx so concrete providers do not fight contravariance
+            ctx: any
+          ) => AsyncIterable<unknown>)
+        | {
+            // biome-ignore lint/suspicious/noExplicitAny: structural wildcard so concrete buffer predicates flow without variance fights
+            readonly buffer?: EventBufferPolicy<any>;
+            // biome-ignore lint/suspicious/noExplicitAny: structural wildcard for event producer ctx so concrete providers do not fight contravariance
+            readonly producer: (ctx: any) => AsyncIterable<unknown>;
+          }
         | z.ZodType<object>
-      > & { messages?: never })
+      >
     | undefined = undefined,
   _SpaceActions extends Record<string, SpaceActionFn> = Record<never, never>,
   _MessageActions extends Record<string, MessageActionFn> = Record<
@@ -509,8 +567,16 @@ export interface AnyPlatformDef {
   // or an object-output Zod schema declaring the payload of a fusor
   // `fusorEvent(...)` channel.
   events?: {
-    // biome-ignore lint/suspicious/noExplicitAny: wildcard event
-    [key: string]: ((ctx: any) => AsyncIterable<any>) | z.ZodType<object>;
+    [key: string]:
+      | // biome-ignore lint/suspicious/noExplicitAny: wildcard event
+      ((ctx: any) => AsyncIterable<any>)
+      | {
+          // biome-ignore lint/suspicious/noExplicitAny: wildcard event buffer
+          readonly buffer?: EventBufferPolicy<any>;
+          // biome-ignore lint/suspicious/noExplicitAny: wildcard event
+          readonly producer: (ctx: any) => AsyncIterable<any>;
+        }
+      | z.ZodType<object>;
   };
 
   lifecycle: {
@@ -584,23 +650,54 @@ interface ExtractDefByName<Name extends string> extends Fn {
 // HotScript Fn's for custom event operations
 // ---------------------------------------------------------------------------
 
+// `NonNullable<…>` strips the `undefined` introduced by the optional
+// `events?:` slot on `PlatformDef` — without it, `Def["events"]` is
+// `_Events | undefined`, which never extends `Record<string, unknown>` and
+// silently drops every declared custom event from both `app.<event>` and
+// `platform.<event>`. Guarding `string extends keyof …` prevents the broad
+// wildcard index signature on `AnyPlatformDef["events"]` from leaking a
+// `[x: string]: AsyncIterable<any>` index onto unparameterized
+// `SpectrumInstance` / `PlatformInstance<AnyPlatformDef>`.
 interface ExtractCustomEventNames extends Fn {
   return: this["arg0"] extends AnyPlatformDef
-    ? this["arg0"]["events"] extends Record<string, unknown>
-      ? Exclude<keyof this["arg0"]["events"], symbol | number>
-      : never
+    ? [NonNullable<this["arg0"]["events"]>] extends [never]
+      ? never
+      : NonNullable<this["arg0"]["events"]> extends Record<string, unknown>
+        ? string extends keyof NonNullable<this["arg0"]["events"]>
+          ? never
+          : Exclude<keyof NonNullable<this["arg0"]["events"]>, symbol | number>
+        : never
     : never;
 }
 
+// Matches `createCustomEventStream` at runtime: plain object payloads are
+// spread with `platform`; callable, primitive, and null payloads (`typeof v !==
+// "object" || v === null`) are wrapped under `payload`; an `unknown` payload
+// may be either at runtime so `payload` is not required.
+type AnnotateCustomEvent<TPayload, TPlatform extends string> = [
+  unknown,
+] extends [TPayload]
+  ? { readonly platform: TPlatform; [key: string]: unknown }
+  : TPayload extends (...args: never[]) => unknown
+    ? { readonly platform: TPlatform; readonly payload: TPayload }
+    : TPayload extends object
+      ? Omit<TPayload, "platform"> & { readonly platform: TPlatform }
+      : { readonly platform: TPlatform; readonly payload: TPayload };
+
 interface ToCustomEventVariant<EventName extends string> extends Fn {
   return: this["arg0"] extends PlatformProviderConfig<infer Def>
-    ? Def["events"] extends Record<string, unknown>
-      ? EventName extends keyof Def["events"]
-        ? InferEventPayload<Def["events"][EventName]> & {
-            platform: Def["name"];
-          }
+    ? [NonNullable<Def["events"]>] extends [never]
+      ? never
+      : NonNullable<Def["events"]> extends Record<string, unknown>
+        ? string extends keyof NonNullable<Def["events"]>
+          ? never
+          : EventName extends keyof NonNullable<Def["events"]>
+            ? AnnotateCustomEvent<
+                InferEventPayload<NonNullable<Def["events"]>[EventName]>,
+                Def["name"]
+              >
+            : never
         : never
-      : never
     : never;
 }
 
@@ -885,16 +982,28 @@ export type PlatformInstance<Def extends AnyPlatformDef> = {
 // Project the optional `events?` slot onto the platform instance as flat
 // async-iterable properties. When `events` is undefined (the 99% case), this
 // resolves to `Record<never, never>` — no extra keys on the instance.
-type CustomEventInstanceProperties<Def extends AnyPlatformDef> =
-  Def["events"] extends Record<string, unknown>
-    ? {
-        [K in Exclude<
-          keyof Def["events"],
-          symbol | number
-        > as K extends ReservedNames ? never : K]: AsyncIterable<
-          InferEventPayload<NonNullable<Def["events"]>[K]>
-        >;
-      }
+type ReservedInstanceEventNames =
+  | ReservedNames
+  | "user"
+  | "space"
+  | "messages"
+  | PlatformWiseActionKey;
+
+type CustomEventInstanceProperties<Def extends AnyPlatformDef> = [
+  NonNullable<Def["events"]>,
+] extends [never]
+  ? Record<never, never>
+  : NonNullable<Def["events"]> extends Record<string, unknown>
+    ? string extends keyof NonNullable<Def["events"]>
+      ? Record<never, never>
+      : {
+          [K in Exclude<
+            keyof NonNullable<Def["events"]>,
+            symbol | number
+          > as K extends ReservedInstanceEventNames ? never : K]: AsyncIterable<
+            InferEventPayload<NonNullable<Def["events"]>[K]>
+          >;
+        }
     : Record<never, never>;
 
 // ---------------------------------------------------------------------------
@@ -902,6 +1011,9 @@ type CustomEventInstanceProperties<Def extends AnyPlatformDef> =
 // ---------------------------------------------------------------------------
 
 export interface PlatformRuntime {
+  // Throws when the owning `Spectrum` instance has already been stopped, so
+  // lazy event property getters can fail fast without opening a subscription.
+  assertNotStopped?: (channel: string) => void;
   client: unknown;
   config: unknown;
   definition: AnyPlatformDef;
@@ -910,10 +1022,9 @@ export interface PlatformRuntime {
   // top-level `spectrum.<event>` streams (the `EventProducer` contract).
   projectConfig: ProjectData | undefined;
   store: Store;
-  // Fanout subscription to a fusor custom event channel (declared as a schema
-  // under `events`). Returns `undefined` when the platform has no such channel
-  // (e.g. every regular, producer-based platform). Fed by the `messages`
-  // handler returning `fusorEvent(channel, data)`.
+  // Fanout subscription to a declared custom event channel under `events`
+  // (either a fusor schema channel or a regular platform's event producer).
+  // Returns `undefined` when the platform declares no such channel.
   subscribeEvent?: (channel: string) => AsyncIterable<unknown> | undefined;
   subscribeMessages: () => ManagedStream<[Space, Message]>;
 }

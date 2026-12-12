@@ -39,6 +39,7 @@ export {
   customizedMiniApp,
 } from "./content/customized-mini-app";
 export { effect, type IMessageMessageEffect } from "./content/effect";
+export { isConversationEvent } from "./conversation-event";
 export type {
   IMessageAppliedReaction,
   IMessageAttachmentMetadata,

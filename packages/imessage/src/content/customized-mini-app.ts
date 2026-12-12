@@ -34,7 +34,8 @@ export const customizedMiniAppSchema = z.object({
   appStoreId: z.number().int().positive().optional(),
   // Bundle identifier of the iMessage extension target.
   extensionBundleId: z.string().nonempty(),
-  // Visible card layout.
+  // Visible card layout. `image` may be set without `imageTitle` to show the
+  // artwork with no text drawn over it.
   layout: layoutSchema,
   // Render with the installed extension's live UI when available.
   live: z.boolean().optional(),

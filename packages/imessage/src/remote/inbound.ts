@@ -37,6 +37,7 @@ import type { IMessageMessage } from "../types";
 import {
   downloadPrimaryAttachment,
   downloadPrimaryAttachmentStream,
+  toAttachmentSize,
 } from "./attachments";
 import {
   chatTypeFromGuid,
@@ -150,7 +151,7 @@ const toAttachmentContent = (
     id: info.guid,
     name: info.fileName,
     mimeType: normalizeAppleAttachmentMimeType(info),
-    size: info.totalBytes,
+    size: toAttachmentSize(info.totalBytes),
     read: async () => await downloadPrimaryAttachment(client, info.guid),
     stream: async () => downloadPrimaryAttachmentStream(client, info.guid),
   });
@@ -164,7 +165,7 @@ const toVoiceContent = (
     id: info.guid,
     name: info.fileName,
     mimeType,
-    size: info.totalBytes,
+    size: toAttachmentSize(info.totalBytes),
     read: async () => await downloadPrimaryAttachment(client, info.guid),
     stream: async () => downloadPrimaryAttachmentStream(client, info.guid),
   });

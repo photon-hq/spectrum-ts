@@ -363,4 +363,39 @@ describe("iMessage local toMessages", () => {
 
     expect(messages).toEqual([]);
   });
+
+  it("keeps the text of a message whose attachment row never arrives once settled", async () => {
+    const messages = await toMessages(
+      localMessage({
+        attachments: [],
+        hasAttachments: false,
+        text: `${ATTACHMENT_PLACEHOLDER} look at this https://example.com/item`,
+      }),
+      { attachmentsSettled: true }
+    );
+
+    expect(messages.map(summarize)).toEqual([
+      {
+        content: {
+          type: "text",
+          text: "look at this https://example.com/item",
+        },
+        id: "msg-1",
+        partIndex: undefined,
+      },
+    ]);
+  });
+
+  it("still drops a settled placeholder-only message with no attachment", async () => {
+    const messages = await toMessages(
+      localMessage({
+        attachments: [],
+        hasAttachments: true,
+        text: ATTACHMENT_PLACEHOLDER,
+      }),
+      { attachmentsSettled: true }
+    );
+
+    expect(messages).toEqual([]);
+  });
 });

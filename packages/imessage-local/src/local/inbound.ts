@@ -105,9 +105,42 @@ const refetchUntilAttachmentsSettle = async (
   return message;
 };
 
+export interface ToMessagesOptions {
+  /**
+   * True once the attachment-join refetch has run out of retries. A message
+   * that still has no attachment rows then keeps its text instead of being
+   * dropped, e.g. text shared from the iOS share sheet that carries a U+FFFC
+   * placeholder for a link preview.
+   */
+  readonly attachmentsSettled?: boolean;
+}
+
+const stripAttachmentPlaceholders = (text: string): string =>
+  text.split(ATTACHMENT_PLACEHOLDER).join("").trim();
+
+// A message still waiting on its attachment rows is held back. Once the
+// refetch is settled, one that never got any keeps its text.
+const resolvePendingAttachmentJoin = (
+  message: LocalIMessage,
+  options: ToMessagesOptions
+): LocalIMessage | undefined => {
+  if (!isPendingAttachmentJoin(message)) {
+    return message;
+  }
+  if (!(options.attachmentsSettled && hasUsableTextPart(message.text))) {
+    return;
+  }
+  return { ...message, text: stripAttachmentPlaceholders(message.text ?? "") };
+};
+
 export const toMessages = async (
-  message: LocalIMessage
+  rawMessage: LocalIMessage,
+  options: ToMessagesOptions = {}
 ): Promise<IMessageMessage[]> => {
+  const message = resolvePendingAttachmentJoin(rawMessage, options);
+  if (!message) {
+    return [];
+  }
   const { chatId, chatKind } = message;
   if (!chatId || chatKind === "unknown") {
     return [];
@@ -121,10 +154,6 @@ export const toMessages = async (
     message.kind !== "text" ||
     message.retractedAt !== null
   ) {
-    return [];
-  }
-
-  if (isPendingAttachmentJoin(message)) {
     return [];
   }
 
@@ -212,7 +241,9 @@ export const messages = (client: IMessageSDK): ManagedStream<IMessageMessage> =>
       const stableMessage = isPendingAttachmentJoin(message)
         ? await refetchUntilAttachmentsSettle(client, message)
         : message;
-      const ms = await toMessages(stableMessage);
+      const ms = await toMessages(stableMessage, {
+        attachmentsSettled: true,
+      });
       for (const m of ms) {
         await emit(m);
       }

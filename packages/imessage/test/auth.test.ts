@@ -77,6 +77,7 @@ const { createCloudClients, disposeCloudAuth, getCloudRecover } = await import(
   "@/auth"
 );
 const { addLineObserver } = await import("@/lines");
+const { clientForPhone } = await import("@/remote/client");
 const { imessage } = await import("@/index");
 const { Spectrum } = await import("@spectrum-ts/core");
 
@@ -577,6 +578,81 @@ describe("imessage cloud auth", () => {
     );
 
     expect(clients).toHaveLength(2);
+
+    await disposeCloudAuth(clients);
+  });
+
+  it("re-mints and routes to a line provisioned after startup", async () => {
+    const { clients } = await startClients(
+      dedicated({ "instance-1": "+15550000001" })
+    );
+    issueImessageTokens.mockResolvedValueOnce(
+      dedicated({ "instance-1": "+15550000001", "instance-2": "+15550000002" })
+    );
+    await vi.advanceTimersByTimeAsync(FORCE_REFRESH_FLOOR_MS);
+
+    const remote = await clientForPhone(clients, "+15550000002");
+
+    expect(remote).toBe(fakeClients[1]);
+    expect(issueImessageTokens).toHaveBeenCalledTimes(2);
+
+    await disposeCloudAuth(clients);
+  });
+
+  it("does not re-mint for a phone the project already serves", async () => {
+    const { clients } = await startClients(
+      dedicated({ "instance-1": "+15550000001" })
+    );
+
+    await clientForPhone(clients, "+15550000001");
+
+    expect(issueImessageTokens).toHaveBeenCalledTimes(1);
+
+    await disposeCloudAuth(clients);
+  });
+
+  it("re-mints once for concurrent lookups of an unknown phone", async () => {
+    const { clients } = await startClients(
+      dedicated({ "instance-1": "+15550000001" })
+    );
+    issueImessageTokens.mockResolvedValueOnce(
+      dedicated({ "instance-1": "+15550000001", "instance-2": "+15550000002" })
+    );
+    await vi.advanceTimersByTimeAsync(FORCE_REFRESH_FLOOR_MS);
+
+    await Promise.all([
+      clientForPhone(clients, "+15550000002"),
+      clientForPhone(clients, "+15550000002"),
+    ]);
+
+    expect(issueImessageTokens).toHaveBeenCalledTimes(2);
+
+    await disposeCloudAuth(clients);
+  });
+
+  it("fails an unknown phone after the refresh still does not list it", async () => {
+    const { clients } = await startClients(
+      dedicated({ "instance-1": "+15550000001" })
+    );
+    await vi.advanceTimersByTimeAsync(FORCE_REFRESH_FLOOR_MS);
+
+    await expect(clientForPhone(clients, "+15559999999")).rejects.toThrow(
+      "No iMessage client serves phone +15559999999. Available: +15550000001"
+    );
+    expect(issueImessageTokens).toHaveBeenCalledTimes(2);
+
+    await disposeCloudAuth(clients);
+  });
+
+  it("fails an unknown phone without re-minting inside the refresh floor", async () => {
+    const { clients } = await startClients(
+      dedicated({ "instance-1": "+15550000001" })
+    );
+
+    await expect(clientForPhone(clients, "+15559999999")).rejects.toThrow(
+      "No iMessage client serves phone +15559999999"
+    );
+    expect(issueImessageTokens).toHaveBeenCalledTimes(1);
 
     await disposeCloudAuth(clients);
   });

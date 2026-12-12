@@ -182,7 +182,7 @@ const handleEdit = async (
     }
     const url = await content.content.url();
     const layout = await content.content.layout();
-    const remote = clientForPhone(client, space.phone);
+    const remote = await clientForPhone(client, space.phone);
     const record = cacheRemoteOutbound(
       remote,
       space,
@@ -204,7 +204,7 @@ const handleEdit = async (
         "customized mini app card edits require a miniAppCardSession from the original send"
       );
     }
-    const remote = clientForPhone(client, space.phone);
+    const remote = await clientForPhone(client, space.phone);
     const record = cacheRemoteOutbound(
       remote,
       space,
@@ -227,7 +227,7 @@ const handleEdit = async (
       `only text content can be edited (got "${content.content.type}")`
     );
   }
-  const remote = clientForPhone(client, space.phone);
+  const remote = await clientForPhone(client, space.phone);
   await remoteEditMessage(remote, space.id, content.target.id, content.content);
 };
 
@@ -244,7 +244,7 @@ const handleUnsend = async (
       "iMessage polls cannot be unsent"
     );
   }
-  const remote = clientForPhone(client, space.phone);
+  const remote = await clientForPhone(client, space.phone);
   const targetContent = content.target.content;
   if (targetContent.type === "reaction") {
     // Tapbacks are removed via `setReaction(..., false)` against the
@@ -267,7 +267,7 @@ const handleStreamText = async (
   space: { id: string; phone: string; type: "dm" | "group" },
   content: StreamText
 ): Promise<ProviderMessageRecord> => {
-  const remote = clientForPhone(client, space.phone);
+  const remote = await clientForPhone(client, space.phone);
   return cacheRemoteOutbound(
     remote,
     space,
@@ -280,7 +280,7 @@ const handleBackground = async (
   space: { id: string; phone: string },
   content: Background
 ): Promise<void> => {
-  const remote = clientForPhone(client, space.phone);
+  const remote = await clientForPhone(client, space.phone);
   await remoteSetBackground(remote, space.id, content);
 };
 
@@ -289,7 +289,7 @@ const handleCustomizedMiniApp = async (
   space: { id: string; phone: string; type: "dm" | "group" },
   content: CustomizedMiniApp
 ): Promise<ProviderMessageRecord> => {
-  const remote = clientForPhone(client, space.phone);
+  const remote = await clientForPhone(client, space.phone);
   return cacheRemoteOutbound(
     remote,
     space,
@@ -309,7 +309,7 @@ const handleApp = async (
 ): Promise<ProviderMessageRecord> => {
   const url = await content.url();
   const layout = await content.layout();
-  const remote = clientForPhone(client, space.phone);
+  const remote = await clientForPhone(client, space.phone);
   return cacheRemoteOutbound(
     remote,
     space,
@@ -325,7 +325,7 @@ const handleRead = async (
   client: IMessageClient,
   space: { id: string; phone: string }
 ): Promise<void> => {
-  const remote = clientForPhone(client, space.phone);
+  const remote = await clientForPhone(client, space.phone);
   await remoteMarkRead(remote, space.id);
 };
 
@@ -333,7 +333,7 @@ const handleShareContactCard = async (
   client: IMessageClient,
   space: { id: string; phone: string }
 ): Promise<void> => {
-  const remote = clientForPhone(client, space.phone);
+  const remote = await clientForPhone(client, space.phone);
   await remoteShareContactCard(remote, space.id);
 };
 
@@ -342,7 +342,7 @@ const handleTyping = async (
   space: { id: string; phone: string },
   state: "start" | "stop"
 ): Promise<void> => {
-  const remote = clientForPhone(client, space.phone);
+  const remote = await clientForPhone(client, space.phone);
   if (state === "start") {
     await remoteStartTyping(remote, space.id);
   } else {
@@ -362,7 +362,7 @@ const handleRename = async (
       "only group chats can be renamed (this space is a DM)"
     );
   }
-  const remote = clientForPhone(client, space.phone);
+  const remote = await clientForPhone(client, space.phone);
   await remoteSetDisplayName(remote, space.id, content);
 };
 
@@ -378,7 +378,7 @@ const handleAvatar = async (
       "only group chats have avatars (this space is a DM)"
     );
   }
-  const remote = clientForPhone(client, space.phone);
+  const remote = await clientForPhone(client, space.phone);
   await remoteSetIcon(remote, space.id, content);
 };
 
@@ -387,16 +387,16 @@ const handleAvatar = async (
  * per-phone client resolution. Mirrors the `handleRename` / `handleAvatar`
  * guard sequence.
  */
-const remoteGroupClient = (
+const remoteGroupClient = async (
   client: IMessageClient,
   space: { id: string; phone: string; type: "dm" | "group" },
   action: string,
   detail: string
-): AdvancedIMessage => {
+): Promise<AdvancedIMessage> => {
   if (space.type !== "group") {
     throw UnsupportedError.action(action, IMESSAGE_PLATFORM, detail);
   }
-  return clientForPhone(client, space.phone);
+  return await clientForPhone(client, space.phone);
 };
 
 const handleAddMember = async (
@@ -404,7 +404,7 @@ const handleAddMember = async (
   space: { id: string; phone: string; type: "dm" | "group" },
   content: AddMember
 ): Promise<void> => {
-  const remote = remoteGroupClient(
+  const remote = await remoteGroupClient(
     client,
     space,
     "addMember",
@@ -418,7 +418,7 @@ const handleRemoveMember = async (
   space: { id: string; phone: string; type: "dm" | "group" },
   content: RemoveMember
 ): Promise<void> => {
-  const remote = remoteGroupClient(
+  const remote = await remoteGroupClient(
     client,
     space,
     "removeMember",
@@ -431,7 +431,7 @@ const handleLeaveSpace = async (
   client: IMessageClient,
   space: { id: string; phone: string; type: "dm" | "group" }
 ): Promise<void> => {
-  const remote = remoteGroupClient(
+  const remote = await remoteGroupClient(
     client,
     space,
     "leaveSpace",
@@ -468,13 +468,13 @@ const handleProviderControlSignal = async (
  * message. `action` labels the error and `pollNoun` is the plural used in the
  * poll-unsupported message.
  */
-const remoteForMessageTarget = (
+const remoteForMessageTarget = async (
   client: IMessageClient,
   space: { phone: string },
   target: { content: { type: string } },
   action: string,
   pollNoun: string
-): AdvancedIMessage => {
+): Promise<AdvancedIMessage> => {
   if (isPollContent(target.content)) {
     throw UnsupportedError.action(
       action,
@@ -482,7 +482,7 @@ const remoteForMessageTarget = (
       `iMessage polls do not support ${pollNoun}`
     );
   }
-  return clientForPhone(client, space.phone);
+  return await clientForPhone(client, space.phone);
 };
 
 const definedIMessage = defineCorePlatform(IMESSAGE_PLATFORM, {
@@ -614,7 +614,7 @@ const definedIMessage = defineCorePlatform(IMESSAGE_PLATFORM, {
       // Dedicated mode: DMs and groups both go through the create API so the
       // server-issued guid is authoritative.
       const phone = input.params?.phone ?? randomPhone(client);
-      const remote = clientForPhone(client, phone);
+      const remote = await clientForPhone(client, phone);
       const { chat } = await remote.chats.create(addresses);
       return {
         id: chat.guid,
@@ -684,7 +684,7 @@ const definedIMessage = defineCorePlatform(IMESSAGE_PLATFORM, {
 
   send: async ({ space, content, client }) => {
     if (content.type === "reply") {
-      const remote = remoteForMessageTarget(
+      const remote = await remoteForMessageTarget(
         client,
         space,
         content.target,
@@ -703,7 +703,7 @@ const definedIMessage = defineCorePlatform(IMESSAGE_PLATFORM, {
       );
     }
     if (content.type === "reaction") {
-      const remote = remoteForMessageTarget(
+      const remote = await remoteForMessageTarget(
         client,
         space,
         content.target,
@@ -779,7 +779,7 @@ const definedIMessage = defineCorePlatform(IMESSAGE_PLATFORM, {
     if (isCustomizedMiniApp(content)) {
       return await handleCustomizedMiniApp(client, space, content);
     }
-    const remote = clientForPhone(client, space.phone);
+    const remote = await clientForPhone(client, space.phone);
     return cacheRemoteOutbound(
       remote,
       space,
@@ -789,7 +789,7 @@ const definedIMessage = defineCorePlatform(IMESSAGE_PLATFORM, {
 
   actions: {
     getMessage: async ({ client }, space, messageId) => {
-      const remote = clientForPhone(client, space.phone);
+      const remote = await clientForPhone(client, space.phone);
       return remoteGetMessage(remote, space.id, messageId, space.phone);
     },
     // List a remote group chat's current participants. Remote + group only;
@@ -797,7 +797,7 @@ const definedIMessage = defineCorePlatform(IMESSAGE_PLATFORM, {
     // (E.164 phone or email); `address`/`country`/`service` ride along per
     // `userSchema`.
     getMembers: async ({ client }, space) => {
-      const remote = remoteGroupClient(
+      const remote = await remoteGroupClient(
         client,
         space,
         "getMembers",
@@ -808,7 +808,7 @@ const definedIMessage = defineCorePlatform(IMESSAGE_PLATFORM, {
     // Download the group chat's current icon; `undefined` when none is set.
     // Remote + group only — mirrors the avatar setter's guards.
     getAvatar: async ({ client }, space) => {
-      const remote = remoteGroupClient(
+      const remote = await remoteGroupClient(
         client,
         space,
         "getAvatar",
@@ -819,7 +819,7 @@ const definedIMessage = defineCorePlatform(IMESSAGE_PLATFORM, {
     // Read a group chat's title. Group-only, remote only — mirrors the other
     // group reads (`getAvatar`, `getMembers`) via `remoteGroupClient`.
     getDisplayName: async ({ client }, space) => {
-      const remote = remoteGroupClient(
+      const remote = await remoteGroupClient(
         client,
         space,
         "getDisplayName",
@@ -855,7 +855,7 @@ const definedIMessage = defineCorePlatform(IMESSAGE_PLATFORM, {
           `imessage.getAttachment requires a phone in multi-phone mode. Available: ${availablePhones(client).join(", ")}`
         );
       })();
-      const remote = clientForPhone(client, routedPhone);
+      const remote = await clientForPhone(client, routedPhone);
       return withSpan(
         "spectrum.imessage.getAttachment",
         {

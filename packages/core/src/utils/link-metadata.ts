@@ -1,4 +1,3 @@
-import ogs from "open-graph-scraper";
 import { type FetchedBytes, fetchUrlBytes } from "./io";
 
 export interface LinkMetadata {
@@ -33,6 +32,9 @@ const cleanString = (v: string | undefined): string | undefined => {
 
 export const fetchLinkMetadata = async (url: string): Promise<LinkMetadata> => {
   try {
+    // Loaded on first use: the scraper's dependency tree is large, and most
+    // apps that import the core never fetch link metadata.
+    const { default: ogs } = await import("open-graph-scraper");
     const result = await ogs({
       url,
       timeout: DEFAULT_TIMEOUT_MS,

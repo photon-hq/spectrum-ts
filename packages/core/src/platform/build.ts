@@ -652,18 +652,21 @@ const splitSendArgs = (
     return { content: args as ContentInput[], options: undefined };
   }
   const content = args.slice(0, -1) as ContentInput[];
-  if (last?.clientMessageId === undefined) {
-    return { content, options: last };
+  // Copied because content resolves asynchronously: a caller that reuses and
+  // mutates one options object must not change the id of a send in progress.
+  const options = last && { ...last };
+  if (options?.clientMessageId === undefined) {
+    return { content, options };
   }
   if (content.length > 1) {
     throw new Error(
       "clientMessageId identifies a single message — send one content item per call"
     );
   }
-  if (!last.clientMessageId.trim()) {
+  if (!options.clientMessageId.trim()) {
     throw new Error("clientMessageId must not be blank");
   }
-  return { content, options: last };
+  return { content, options };
 };
 
 export function buildSpace(params: BuildSpaceParams): Space {

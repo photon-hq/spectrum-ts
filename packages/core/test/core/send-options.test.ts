@@ -83,6 +83,22 @@ describe("space.send options", () => {
     }
   });
 
+  it("keeps each send's id when the caller mutates a reused object", async () => {
+    const { send, space, stop } = await setup("options_mutated");
+    try {
+      const options = { clientMessageId: "order-1" };
+      const first = space.send("one", options);
+      options.clientMessageId = "order-2";
+      await Promise.all([first, space.send("two", options)]);
+
+      expect(
+        send.mock.calls.map(([call]) => call.options?.clientMessageId)
+      ).toEqual(["order-1", "order-2"]);
+    } finally {
+      await stop();
+    }
+  });
+
   it("leaves options out when the caller passes none", async () => {
     const { send, space, stop } = await setup("options_absent");
     try {

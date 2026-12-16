@@ -105,7 +105,7 @@ describe("sendStreamText", () => {
     );
 
     expect(sendText).toHaveBeenCalledTimes(1);
-    expect(sendText.mock.calls[0]).toEqual(["chat", "Hello"]);
+    expect(sendText.mock.calls[0]).toEqual(["chat", "Hello", {}]);
     expect(edit).toHaveBeenCalledTimes(1);
     expect(edit.mock.calls[0]).toEqual(["chat", "msg-guid", "Hello world"]);
 
@@ -129,7 +129,7 @@ describe("sendStreamText", () => {
     );
 
     expect(sendText).toHaveBeenCalledTimes(1);
-    expect(sendText.mock.calls[0]).toEqual(["chat", "hi"]);
+    expect(sendText.mock.calls[0]).toEqual(["chat", "hi", {}]);
     expect(edit).not.toHaveBeenCalled();
     expect(result.content).toEqual({ type: "text", text: "hi" });
     expect(result).toMatchObject({

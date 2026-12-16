@@ -12,6 +12,9 @@ these features require the cloud `@spectrum-ts/imessage` package.
   <Card title="Message effects" icon="sparkles" href="/spectrum-ts/providers/imessage/messaging-features/message-effects">
     Send bubble and screen effects with text, markdown, or attachments.
   </Card>
+  <Card title="Safe retries" icon="shield-check" href="/spectrum-ts/providers/imessage/messaging-features/safe-retries">
+    Retry a timed-out send without delivering it twice.
+  </Card>
   <Card title="Chat renaming" icon="pen-line" href="/spectrum-ts/providers/imessage/messaging-features/chat-renaming">
     Change the display name of a group chat.
   </Card>

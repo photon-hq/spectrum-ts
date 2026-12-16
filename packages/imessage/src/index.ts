@@ -265,13 +265,14 @@ const handleUnsend = async (
 const handleStreamText = async (
   client: IMessageClient,
   space: { id: string; phone: string; type: "dm" | "group" },
-  content: StreamText
+  content: StreamText,
+  clientMessageId: string | undefined
 ): Promise<ProviderMessageRecord> => {
   const remote = clientForPhone(client, space.phone);
   return cacheRemoteOutbound(
     remote,
     space,
-    await remoteSendStreamText(remote, space.id, content)
+    await remoteSendStreamText(remote, space.id, content, clientMessageId)
   );
 };
 
@@ -287,13 +288,19 @@ const handleBackground = async (
 const handleCustomizedMiniApp = async (
   client: IMessageClient,
   space: { id: string; phone: string; type: "dm" | "group" },
-  content: CustomizedMiniApp
+  content: CustomizedMiniApp,
+  clientMessageId: string | undefined
 ): Promise<ProviderMessageRecord> => {
   const remote = clientForPhone(client, space.phone);
   return cacheRemoteOutbound(
     remote,
     space,
-    await remoteSendCustomizedMiniApp(remote, space.id, content)
+    await remoteSendCustomizedMiniApp(
+      remote,
+      space.id,
+      content,
+      clientMessageId
+    )
   );
 };
 
@@ -305,7 +312,8 @@ const handleCustomizedMiniApp = async (
 const handleApp = async (
   client: IMessageClient,
   space: { id: string; phone: string; type: "dm" | "group" },
-  content: App
+  content: App,
+  clientMessageId: string | undefined
 ): Promise<ProviderMessageRecord> => {
   const url = await content.url();
   const layout = await content.layout();
@@ -316,7 +324,8 @@ const handleApp = async (
     await remoteSendCustomizedMiniApp(
       remote,
       space.id,
-      toSpectrumMiniApp(url, layout, content.live)
+      toSpectrumMiniApp(url, layout, content.live),
+      clientMessageId
     )
   );
 };
@@ -682,7 +691,8 @@ const definedIMessage = defineCorePlatform(IMESSAGE_PLATFORM, {
         : undefined
     ),
 
-  send: async ({ space, content, client }) => {
+  send: async ({ space, content, client, options }) => {
+    const clientMessageId = options?.clientMessageId;
     if (content.type === "reply") {
       const remote = remoteForMessageTarget(
         client,
@@ -698,7 +708,8 @@ const definedIMessage = defineCorePlatform(IMESSAGE_PLATFORM, {
           remote,
           space.id,
           content.target.id,
-          content.content
+          content.content,
+          clientMessageId
         )
       );
     }
@@ -720,7 +731,8 @@ const definedIMessage = defineCorePlatform(IMESSAGE_PLATFORM, {
           remote,
           space.id,
           content.target as unknown as IMessageMessage,
-          content.emoji
+          content.emoji,
+          clientMessageId
         )
       );
     }
@@ -737,7 +749,7 @@ const definedIMessage = defineCorePlatform(IMESSAGE_PLATFORM, {
       return;
     }
     if (content.type === "streamText") {
-      return await handleStreamText(client, space, content);
+      return await handleStreamText(client, space, content, clientMessageId);
     }
     if (content.type === "rename") {
       await handleRename(client, space, content);
@@ -767,7 +779,7 @@ const definedIMessage = defineCorePlatform(IMESSAGE_PLATFORM, {
       return;
     }
     if (content.type === "app") {
-      return await handleApp(client, space, content);
+      return await handleApp(client, space, content, clientMessageId);
     }
     // iMessage-only fire-and-forget signals (`background`, `contactCard`) that
     // live outside the universal `Content` union — see the helper.
@@ -777,13 +789,18 @@ const definedIMessage = defineCorePlatform(IMESSAGE_PLATFORM, {
     // Also iMessage-only, but unlike the fire-and-forget signals above it
     // produces a real message — return the record rather than no id.
     if (isCustomizedMiniApp(content)) {
-      return await handleCustomizedMiniApp(client, space, content);
+      return await handleCustomizedMiniApp(
+        client,
+        space,
+        content,
+        clientMessageId
+      );
     }
     const remote = clientForPhone(client, space.phone);
     return cacheRemoteOutbound(
       remote,
       space,
-      await remoteSend(remote, space.id, content)
+      await remoteSend(remote, space.id, content, clientMessageId)
     );
   },
 

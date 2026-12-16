@@ -10,6 +10,7 @@ import {
 } from "@spectrum-ts/core/authoring";
 import type { MessageCache } from "../cache";
 import type { IMessageMessage } from "../types";
+import { idempotencyOption } from "./idempotency";
 import { chatTypeFromGuid, toChatGuid, toMessageGuid } from "./ids";
 import {
   isIMessageMessage,
@@ -155,7 +156,8 @@ export const reactToMessage = async (
   remote: AdvancedIMessage,
   spaceId: string,
   target: IMessageMessage,
-  reaction: string
+  reaction: string,
+  clientMessageId?: string
 ): Promise<ProviderMessageRecord> => {
   const { guid, opts } = tapbackTarget(target);
   const sent = await remote.messages.setReaction(
@@ -163,7 +165,7 @@ export const reactToMessage = async (
     guid,
     toSettableReaction(reaction),
     true,
-    opts
+    { ...opts, ...idempotencyOption(clientMessageId) }
   );
 
   // `sent` is the real tapback message — its guid gives the reaction Message

@@ -5,6 +5,18 @@ import type { ContentInput } from "../content/types";
 import type { Message } from "./message";
 import type { AgentSender, User } from "./user";
 
+/** Per-call options for `space.send(content, options)`. */
+export interface SendOptions {
+  /**
+   * Caller-chosen key for this one message. Reuse it only to retry the same
+   * send, so a retry after a timeout cannot deliver the message twice.
+   *
+   * Only providers whose platform deduplicates sends honor it (iMessage
+   * today); the others ignore it and a retry sends again.
+   */
+  clientMessageId?: string;
+}
+
 export interface Space<_Def = unknown> {
   readonly __platform: string;
   /**
@@ -128,12 +140,18 @@ export interface Space<_Def = unknown> {
    * fails the `ReactionBuilder` shape and falls through.
    */
   send(
-    content: ReactionBuilder
+    content: ReactionBuilder,
+    options?: SendOptions
   ): Promise<
     (Message<string, AgentSender> & { content: Reaction }) | undefined
   >;
+  /**
+   * Pass `options` to set a per-call `clientMessageId`. It identifies a single
+   * message, so it is only accepted when sending one content item.
+   */
   send(
-    content: ContentInput
+    content: ContentInput,
+    options?: SendOptions
   ): Promise<Message<string, AgentSender> | undefined>;
   send(
     ...content: [ContentInput, ContentInput, ...ContentInput[]]

@@ -30,7 +30,7 @@ import type { BaseContent, Content, ContentInput } from "../content/types";
 import { typing as typingContent } from "../content/typing";
 import { unsend as unsendContent } from "../content/unsend";
 import type { Message } from "../types/message";
-import type { Space } from "../types/space";
+import type { SendOptions, Space } from "../types/space";
 import type { AgentSender, User } from "../types/user";
 import { UnsupportedError } from "../utils/errors";
 import { markdownToPlainText } from "../utils/markdown";
@@ -636,6 +636,36 @@ const isRawProviderRecord = (v: unknown): v is ProviderMessageRecord => {
   );
 };
 
+type SendArg = ContentInput | SendOptions | undefined;
+
+const isSendOptions = (arg: SendArg): arg is SendOptions | undefined =>
+  arg === undefined || (typeof arg === "object" && !("build" in arg));
+
+// `send` takes either several content items or one item plus options. The key
+// identifies one message, so sharing it across items would make the platform
+// drop every item after the first as a duplicate.
+const splitSendArgs = (
+  args: readonly SendArg[]
+): { content: ContentInput[]; options: SendOptions | undefined } => {
+  const last = args.at(-1);
+  if (args.length === 1 || !isSendOptions(last)) {
+    return { content: args as ContentInput[], options: undefined };
+  }
+  const content = args.slice(0, -1) as ContentInput[];
+  if (last?.clientMessageId === undefined) {
+    return { content, options: last };
+  }
+  if (content.length > 1) {
+    throw new Error(
+      "clientMessageId identifies a single message — send one content item per call"
+    );
+  }
+  if (!last.clientMessageId.trim()) {
+    throw new Error("clientMessageId must not be blank");
+  }
+  return { content, options: last };
+};
+
 export function buildSpace(params: BuildSpaceParams): Space {
   const {
     spaceRef,
@@ -651,7 +681,8 @@ export function buildSpace(params: BuildSpaceParams): Space {
   let space: Space;
 
   async function dispatchSend(
-    item: Content
+    item: Content,
+    options?: SendOptions
   ): Promise<Message<string, AgentSender> | undefined> {
     return withSpan(
       "spectrum.message.send",
@@ -674,6 +705,7 @@ export function buildSpace(params: BuildSpaceParams): Space {
           (await definition.send({
             ...actionCtx,
             content,
+            ...(options ? { options } : {}),
           })) as ProviderMessageRecord | undefined;
         let raw: ProviderMessageRecord | undefined;
         try {
@@ -714,14 +746,15 @@ export function buildSpace(params: BuildSpaceParams): Space {
       : item;
 
   async function sendImpl(
-    ...content: [ContentInput, ...ContentInput[]]
+    ...args: [ContentInput, ...SendArg[]]
   ): Promise<
     Message<string, AgentSender> | Message<string, AgentSender>[] | undefined
   > {
+    const { content, options } = splitSendArgs(args);
     const resolved = await resolveContents(content);
     const results: Message<string, AgentSender>[] = [];
     for (const item of resolved) {
-      const sent = await dispatchSend(withTypingTarget(item));
+      const sent = await dispatchSend(withTypingTarget(item), options);
       if (sent) {
         results.push(sent);
       }

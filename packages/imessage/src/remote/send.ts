@@ -16,6 +16,7 @@ import {
 import { unsupportedRemoteContent } from "../shared/errors";
 import { vcardFileName } from "../shared/vcard";
 import type { IMessageMessage } from "../types";
+import { idempotencyOption } from "./idempotency";
 import {
   type AttachmentGuid,
   type ChatGuid,
@@ -84,14 +85,16 @@ const outboundGroupItem = (
 const providerGroup = (items: IMessageMessage[]): Content =>
   asGroup({ items: items as unknown as Message[] });
 
-const withReply = (
-  options: SendOptions,
-  replyTo: ReplyTarget | undefined
-): SendOptions => (replyTo ? { ...options, replyTo } : options);
+type DeliveryOptions = Pick<SendOptions, "clientMessageId" | "replyTo">;
 
-const replyOptions = (
-  replyTo: ReplyTarget | undefined
-): SendOptions | undefined => (replyTo ? { replyTo } : undefined);
+const withDelivery = <T extends object>(
+  options: T,
+  { clientMessageId, replyTo }: DeliveryOptions
+): T & DeliveryOptions => ({
+  ...options,
+  ...(replyTo ? { replyTo } : {}),
+  ...idempotencyOption(clientMessageId),
+});
 
 const effectOption = (
   effect: MessageEffect | undefined
@@ -196,7 +199,7 @@ const sendContent = async (
   spaceId: string,
   chat: ChatGuid,
   content: Content,
-  replyTo?: ReplyTarget,
+  delivery: DeliveryOptions,
   effect?: MessageEffect
 ): Promise<ProviderMessageRecord> => {
   switch (content.type) {
@@ -206,14 +209,14 @@ const sendContent = async (
         spaceId,
         chat,
         content.content,
-        replyTo,
+        delivery,
         content.effect as MessageEffect
       );
     case "text": {
       const message = await remote.messages.sendText(
         chat,
         content.text,
-        withReply(effectOption(effect), replyTo)
+        withDelivery(effectOption(effect), delivery)
       );
       return outboundMessage(spaceId, message, content);
     }
@@ -222,12 +225,12 @@ const sendContent = async (
       const message = await remote.messages.sendText(
         chat,
         rendered.text,
-        withReply(
+        withDelivery(
           {
             ...effectOption(effect),
             ...formattingOption(rendered.formatting),
           },
-          replyTo
+          delivery
         )
       );
       return outboundMessage(spaceId, message, content);
@@ -236,7 +239,7 @@ const sendContent = async (
       const message = await remote.messages.sendText(
         chat,
         content.url,
-        withReply({ enableLinkPreview: true }, replyTo)
+        withDelivery({ enableLinkPreview: true }, delivery)
       );
       return outboundMessage(spaceId, message, content);
     }
@@ -245,7 +248,7 @@ const sendContent = async (
       const message = await remote.messages.sendAttachment(
         chat,
         guid,
-        withReply(effectOption(effect), replyTo)
+        withDelivery(effectOption(effect), delivery)
       );
       return outboundMessage(spaceId, message, content);
     }
@@ -254,20 +257,21 @@ const sendContent = async (
       const message = await remote.messages.sendAttachment(
         chat,
         guid,
-        replyOptions(replyTo)
+        withDelivery({}, delivery)
       );
       return outboundMessage(spaceId, message, content);
     }
     case "voice": {
       const { guid } = await uploadVoice(remote, content);
-      const message = await remote.messages.sendAttachment(chat, guid, {
-        isAudioMessage: true,
-        ...replyOptions(replyTo),
-      });
+      const message = await remote.messages.sendAttachment(
+        chat,
+        guid,
+        withDelivery({ isAudioMessage: true }, delivery)
+      );
       return outboundMessage(spaceId, message, content);
     }
     case "poll":
-      if (replyTo) {
+      if (delivery.replyTo) {
         throw unsupportedRemoteContent(
           "poll",
           "polls cannot be sent as replies"
@@ -284,7 +288,8 @@ const sendContent = async (
         await remote.polls.create(
           chat,
           content.title,
-          content.options.map((option) => option.title)
+          content.options.map((option) => option.title),
+          idempotencyOption(delivery.clientMessageId)
         ),
         content
       );
@@ -345,7 +350,8 @@ const resolvePart = async (
 export const send = async (
   remote: AdvancedIMessage,
   spaceId: string,
-  content: Content
+  content: Content,
+  clientMessageId?: string
 ): Promise<ProviderMessageRecord> => {
   const chat = toChatGuid(spaceId);
 
@@ -357,7 +363,8 @@ export const send = async (
     );
     const message = await remote.messages.sendMultipart(
       chat,
-      resolved.map((part, idx) => ({ ...part, bubbleIndex: idx }))
+      resolved.map((part, idx) => ({ ...part, bubbleIndex: idx })),
+      idempotencyOption(clientMessageId)
     );
     const parentGuid = message.guid;
     const timestamp = message.dateCreated;
@@ -384,17 +391,21 @@ export const send = async (
     );
   }
 
-  return sendContent(remote, spaceId, chat, content);
+  return sendContent(remote, spaceId, chat, content, { clientMessageId });
 };
 
 export const replyToMessage = async (
   remote: AdvancedIMessage,
   spaceId: string,
   msgId: string,
-  content: Content
+  content: Content,
+  clientMessageId?: string
 ): Promise<ProviderMessageRecord> => {
   const chat = toChatGuid(spaceId);
-  return sendContent(remote, spaceId, chat, content, replyTargetFromId(msgId));
+  return sendContent(remote, spaceId, chat, content, {
+    clientMessageId,
+    replyTo: replyTargetFromId(msgId),
+  });
 };
 
 export const editMessage = async (

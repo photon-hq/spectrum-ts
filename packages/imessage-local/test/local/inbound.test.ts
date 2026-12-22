@@ -1,6 +1,10 @@
-import type { Message as LocalIMessage } from "@photon-ai/imessage-kit";
+import type {
+  IMessageSDK,
+  Message as LocalIMessage,
+} from "@photon-ai/imessage-kit";
+import { collectUntilIdle } from "@spectrum-ts/test-support/timing";
 import { describe, expect, it } from "vitest";
-import { toMessages } from "@/local/inbound";
+import { messages as localMessages, toMessages } from "@/local/inbound";
 
 const CREATED_AT = new Date(1_700_000_000_000);
 const ATTACHMENT_PLACEHOLDER = "\uFFFC";
@@ -362,5 +366,105 @@ describe("iMessage local toMessages", () => {
     );
 
     expect(messages).toEqual([]);
+  });
+
+  it("omits size on attachment content when sizeBytes is negative or not a safe integer", async () => {
+    const cases = [
+      { id: "att-neg", sizeBytes: -1, expected: undefined },
+      { id: "att-float", sizeBytes: 1.5, expected: undefined },
+      { id: "att-nan", sizeBytes: Number.NaN, expected: undefined },
+      {
+        id: "att-inf",
+        sizeBytes: Number.POSITIVE_INFINITY,
+        expected: undefined,
+      },
+      { id: "att-zero", sizeBytes: 0, expected: 0 },
+      { id: "att-pos", sizeBytes: 1024, expected: 1024 },
+    ];
+
+    for (const { id, sizeBytes, expected } of cases) {
+      const [message] = await toMessages(
+        localMessage({
+          attachments: [attachment(id, "photo.jpg", "image/jpeg", sizeBytes)],
+          hasAttachments: true,
+          text: undefined,
+        })
+      );
+
+      expect(message?.content).toMatchObject({
+        id,
+        mimeType: "image/jpeg",
+        name: "photo.jpg",
+        size: expected,
+        type: "attachment",
+      });
+    }
+  });
+
+  it("omits size on voice content when sizeBytes is negative", async () => {
+    const [message] = await toMessages(
+      localMessage({
+        attachments: [
+          attachment(
+            "voice-neg",
+            "Audio Message.caf",
+            "application/octet-stream",
+            -1,
+            "com.apple.coreaudio-format"
+          ),
+        ],
+        hasAttachments: true,
+        isAudioMessage: true,
+        isExpirable: true,
+        text: undefined,
+      })
+    );
+
+    expect(message?.content).toMatchObject({
+      id: "voice-neg",
+      mimeType: "audio/x-caf",
+      name: "Audio Message.caf",
+      size: undefined,
+      type: "voice",
+    });
+  });
+
+  it("keeps the local inbound stream alive when an attachment has negative sizeBytes", async () => {
+    const fakeClient = {
+      startWatching: async ({
+        onIncomingMessage,
+      }: {
+        onIncomingMessage?: (message: LocalIMessage) => void;
+      }) => {
+        onIncomingMessage?.(
+          localMessage({
+            attachments: [attachment("att-neg", "photo.jpg", "image/jpeg", -1)],
+            hasAttachments: true,
+            id: "msg-neg",
+            text: undefined,
+          })
+        );
+        onIncomingMessage?.(
+          localMessage({
+            id: "msg-after",
+            text: "still alive",
+          })
+        );
+      },
+      stopWatching: async () => undefined,
+    } as unknown as IMessageSDK;
+
+    const received = await collectUntilIdle(localMessages(fakeClient));
+
+    expect(received.map((m) => m.id)).toEqual(["msg-neg:att-neg", "msg-after"]);
+    expect(received[0]?.content).toMatchObject({
+      id: "att-neg",
+      size: undefined,
+      type: "attachment",
+    });
+    expect(received[1]?.content).toEqual({
+      text: "still alive",
+      type: "text",
+    });
   });
 });

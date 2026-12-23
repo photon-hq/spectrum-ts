@@ -1,4 +1,5 @@
 import type { AdvancedIMessage } from "@photon-ai/advanced-imessage/grpc";
+import { getCloudRecover } from "../auth";
 import { type RemoteClient, SHARED_PHONE } from "../types";
 
 export const isSharedMode = (clients: RemoteClient[]): boolean =>
@@ -7,10 +8,10 @@ export const isSharedMode = (clients: RemoteClient[]): boolean =>
 export const availablePhones = (clients: RemoteClient[]): string[] =>
   clients.map((c) => c.phone);
 
-export const clientForPhone = (
+const findClient = (
   clients: RemoteClient[],
   phone: string
-): AdvancedIMessage => {
+): AdvancedIMessage | undefined => {
   // Shared mode: a single client serves every conversation regardless of
   // the phone arg, since the SDK exposes no per-number routing in this mode.
   if (isSharedMode(clients)) {
@@ -20,14 +21,32 @@ export const clientForPhone = (
     }
     return entry.client;
   }
-  const entry = clients.find((c) => c.phone === phone);
-  if (!entry) {
-    const list = availablePhones(clients).join(", ") || "<none>";
-    throw new Error(
-      `No iMessage client serves phone ${phone}. Available: ${list}`
-    );
+  return clients.find((c) => c.phone === phone)?.client;
+};
+
+export const clientForPhone = async (
+  clients: RemoteClient[],
+  phone: string
+): Promise<AdvancedIMessage> => {
+  const known = findClient(clients, phone);
+  if (known) {
+    return known;
   }
-  return entry.client;
+  // A line provisioned after startup only appears at the next token renewal.
+  // Re-minting now lets a long-lived process send on it straight away instead
+  // of failing until then.
+  const refresh = getCloudRecover(clients);
+  if (refresh) {
+    await refresh();
+    const refreshed = findClient(clients, phone);
+    if (refreshed) {
+      return refreshed;
+    }
+  }
+  const list = availablePhones(clients).join(", ") || "<none>";
+  throw new Error(
+    `No iMessage client serves phone ${phone}. Available: ${list}`
+  );
 };
 
 export const randomPhone = (clients: RemoteClient[]): string => {

@@ -18,7 +18,15 @@ const messages = reply.map((text, index) => ({
 }));
 ```
 
-Most modern messaging transports support stable client-side IDs for dedup, and Spectrum surfaces them through the provider interface - check what your provider exposes before assuming you need to build dedup yourself.
+In Spectrum, pass it as `clientMessageId` when you send:
+
+```ts
+for (const { text, clientGuid } of messages) {
+  await space.send(text, { clientMessageId: clientGuid });
+}
+```
+
+iMessage deduplicates on this ID for one hour; other providers ignore it. Make `jobId` globally unique, and see [Safe retries](/spectrum-ts/providers/imessage/messaging-features/safe-retries) for how to handle a duplicate.
 
 The reason `clientGuid` must be stable is subtle: a worker that crashes after the transport ack'd but before the worker recorded it will retry the same message. Without a stable GUID, the transport sees a "new" message and delivers a duplicate.
 

@@ -171,6 +171,7 @@ describe("send (markdown)", () => {
           bubbleIndex: 1,
         },
       ],
+      {},
     ]);
   });
 

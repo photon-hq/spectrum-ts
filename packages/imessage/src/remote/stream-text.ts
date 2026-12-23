@@ -8,6 +8,7 @@ import {
   type ProviderMessageRecord,
 } from "@spectrum-ts/core/authoring";
 import { unsupportedRemoteContent } from "../shared/errors";
+import { idempotencyOption } from "./idempotency";
 import { toChatGuid, toMessageGuid } from "./ids";
 import { toMessageMetadata } from "./message-metadata";
 
@@ -36,7 +37,8 @@ const MAX_EDITS = 5;
 export const sendStreamText = async (
   remote: AdvancedIMessage,
   spaceId: string,
-  content: StreamText
+  content: StreamText,
+  clientMessageId?: string
 ): Promise<ProviderMessageRecord> => {
   if (content.format === "markdown") {
     // Thrown before the stream is consumed, so the send pipeline's fallback
@@ -74,7 +76,11 @@ export const sendStreamText = async (
 
     if (!sent) {
       // Send the first chunk straight away to get a message id to edit into.
-      sent = await remote.messages.sendText(chat, full);
+      sent = await remote.messages.sendText(
+        chat,
+        full,
+        idempotencyOption(clientMessageId)
+      );
       lastSentText = full;
       lastEditAt = Date.now();
       continue;

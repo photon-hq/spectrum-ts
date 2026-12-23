@@ -17,10 +17,10 @@ vi.mock("@photon-ai/otel", async (original) => {
   };
 });
 
-// Drives the real inbound path — messages() -> clientStream -> toMessages —
+// Drives the real inbound path — messages() -> LineEventHub -> toMessages —
 // with a fake client whose event stream yields the given raw messages.
 const fakeClient = (inbounds: unknown[]): WhatsAppClient => {
-  const filtered = {
+  const eventStream = {
     async *[Symbol.asyncIterator]() {
       for (const inbound of inbounds) {
         yield { type: "message", message: inbound };
@@ -29,7 +29,7 @@ const fakeClient = (inbounds: unknown[]): WhatsAppClient => {
     close: async () => undefined,
   };
   return {
-    events: { subscribe: () => ({ filter: () => filtered }) },
+    events: { subscribe: () => eventStream },
   } as unknown as WhatsAppClient;
 };
 

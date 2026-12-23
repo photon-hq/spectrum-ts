@@ -7,14 +7,14 @@ import type { WhatsAppMessage } from "@/types";
 // Drives the real inbound path — messages() -> clientStream -> toMessages —
 // with a fake client whose event stream yields one message.
 const fakeClient = (inbound: Record<string, unknown>): WhatsAppClient => {
-  const filtered = {
+  const stream = {
     async *[Symbol.asyncIterator]() {
       yield { type: "message", message: inbound };
     },
     close: async () => undefined,
   };
   return {
-    events: { subscribe: () => ({ filter: () => filtered }) },
+    events: { subscribe: () => stream },
   } as unknown as WhatsAppClient;
 };
 
@@ -154,7 +154,7 @@ describe("whatsapp inbound quoted-reply context", () => {
       id: "wamid.OK1",
       context: { id: "wamid.QUOTED9" },
     });
-    const filtered = {
+    const stream = {
       async *[Symbol.asyncIterator]() {
         yield { type: "message", message: poison };
         yield { type: "message", message: good };
@@ -162,7 +162,7 @@ describe("whatsapp inbound quoted-reply context", () => {
       close: async () => undefined,
     };
     const client = {
-      events: { subscribe: () => ({ filter: () => filtered }) },
+      events: { subscribe: () => stream },
     } as unknown as WhatsAppClient;
 
     // The stream deliberately stays open when a line's event stream ends — a

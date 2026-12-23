@@ -452,6 +452,167 @@ describe("whatsapp cloud auth stream renewal", () => {
     expect((await pendingNext).done).toBe(true);
   });
 
+  it("forwards the latest non-empty cursor to the refreshed client across token-refresh swaps", async () => {
+    const clients = await createCloudClients("project-1", "secret-1");
+
+    const makeControllableSource = (
+      events: {
+        cursor: string;
+        type: "status";
+        status: Record<string, unknown>;
+      }[]
+    ): AsyncIterable<unknown> => ({
+      async *[Symbol.asyncIterator]() {
+        for (const event of events) {
+          yield event;
+        }
+        await new Promise(() => undefined);
+      },
+    });
+
+    rawClients[0]?.events.subscribe.mockImplementationOnce(
+      () =>
+        new FakeTypedEventStream(
+          makeControllableSource([
+            {
+              cursor: "cursor-1",
+              type: "status",
+              status: { id: "wamid.1", status: "sent" },
+            },
+            {
+              cursor: "",
+              type: "status",
+              status: { id: "wamid.1", status: "delivered" },
+            },
+            {
+              cursor: "cursor-2",
+              type: "status",
+              status: { id: "wamid.1", status: "failed" },
+            },
+          ])
+        )
+    );
+
+    const eventStream = clients[0]?.events.subscribe({
+      cursor: "cursor-0",
+      stallTimeoutMs: 60_000,
+    });
+    if (!eventStream) {
+      throw new Error("expected a WhatsApp event stream");
+    }
+
+    const iterator = eventStream[Symbol.asyncIterator]();
+    expect((await iterator.next()).value).toMatchObject({ cursor: "cursor-1" });
+    expect((await iterator.next()).value).toMatchObject({ cursor: "" });
+    expect((await iterator.next()).value).toMatchObject({ cursor: "cursor-2" });
+
+    expect(rawClients[0]?.events.subscribe).toHaveBeenCalledWith({
+      cursor: "cursor-0",
+      stallTimeoutMs: 60_000,
+    });
+
+    const originalCreateClient = createClient.getMockImplementation();
+    if (!originalCreateClient) {
+      throw new Error("missing client constructor");
+    }
+    createClient.mockImplementationOnce((options) => {
+      const nextRaw = originalCreateClient(options);
+      nextRaw.events.subscribe.mockImplementationOnce(
+        () =>
+          new FakeTypedEventStream(
+            makeControllableSource([
+              {
+                cursor: "cursor-3",
+                type: "status",
+                status: { id: "wamid.resumed", status: "delivered" },
+              },
+            ])
+          )
+      );
+      return nextRaw;
+    });
+
+    // Trigger token renewal + client swap; the refreshed client must receive
+    // the last seen cursor so `@photon-ai/whatsapp-business` catches up cleanly.
+    await clients[0]?.messages.markRead("wamid.1");
+
+    expect((await iterator.next()).value).toMatchObject({
+      cursor: "cursor-3",
+      status: { id: "wamid.resumed", status: "delivered" },
+    });
+    expect(rawClients[1]?.events.subscribe).toHaveBeenCalledWith({
+      cursor: "cursor-2",
+      stallTimeoutMs: 60_000,
+    });
+
+    const pendingNext = iterator.next();
+    await eventStream.close();
+    await disposeCloudAuth(clients);
+    expect((await pendingNext).done).toBe(true);
+  });
+
+  it("forwards the latest seen cursor when resubscribing after a stream error", async () => {
+    vi.useFakeTimers();
+    const clients = await createCloudClients("project-1", "secret-1");
+
+    let attempt = 0;
+    rawClients[0]?.events.subscribe.mockImplementation(() => {
+      attempt += 1;
+      if (attempt === 1) {
+        return new FakeTypedEventStream({
+          async *[Symbol.asyncIterator]() {
+            yield {
+              cursor: "cursor-err-1",
+              type: "status",
+              status: { id: "wamid.err", status: "sent" },
+            };
+            throw new Error("transient disconnect");
+          },
+        });
+      }
+      return new FakeTypedEventStream({
+        async *[Symbol.asyncIterator]() {
+          yield {
+            cursor: "cursor-err-2",
+            type: "status",
+            status: { id: "wamid.live-after-err", status: "failed" },
+          };
+          await new Promise(() => undefined);
+        },
+      });
+    });
+
+    const eventStream = clients[0]?.events.subscribe();
+    if (!eventStream) {
+      throw new Error("expected a WhatsApp event stream");
+    }
+    const iterator = eventStream[Symbol.asyncIterator]();
+    expect((await iterator.next()).value).toMatchObject({
+      cursor: "cursor-err-1",
+    });
+
+    const recoveredNext = iterator.next();
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect((await recoveredNext).value).toMatchObject({
+      cursor: "cursor-err-2",
+      status: { id: "wamid.live-after-err", status: "failed" },
+    });
+    expect(rawClients[0]?.events.subscribe).toHaveBeenCalledTimes(2);
+    expect(rawClients[0]?.events.subscribe).toHaveBeenNthCalledWith(
+      1,
+      undefined
+    );
+    expect(rawClients[0]?.events.subscribe).toHaveBeenNthCalledWith(2, {
+      cursor: "cursor-err-1",
+    });
+
+    const pendingNext = iterator.next();
+    await eventStream.close();
+    await disposeCloudAuth(clients);
+    expect((await pendingNext).done).toBe(true);
+  });
+
   it("coalesces concurrent near-expiry refresh requests", async () => {
     let resolveRefresh:
       | ((value: FakeTokenResponse | PromiseLike<FakeTokenResponse>) => void)

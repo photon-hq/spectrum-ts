@@ -1,6 +1,12 @@
 import { createClient } from "@photon-ai/whatsapp-business";
 import { definePlatform, UnsupportedError } from "@spectrum-ts/core";
 import { createCloudClients, disposeCloudAuth } from "./auth";
+import {
+  DEFAULT_STATUS_BUFFER_LIMIT,
+  messageStatus,
+  type WhatsAppStatusUpdate,
+} from "./events";
+import { setLineId } from "./lines";
 import { messages, send } from "./messages";
 import {
   configSchema,
@@ -20,6 +26,13 @@ export {
   whatsappTemplateSchema,
 } from "./content/template";
 export { WhatsAppPartialSendError } from "./errors/partial-send";
+export type {
+  WhatsAppApiError,
+  WhatsAppMessageStatus,
+  WhatsAppStatusConversation,
+  WhatsAppStatusPricing,
+  WhatsAppStatusUpdate,
+} from "./events";
 
 const PLATFORM_ID = "whatsapp_business";
 
@@ -34,13 +47,13 @@ export const whatsappBusiness = definePlatform(PLATFORM_ID, {
       signal,
     }): Promise<WhatsAppClients> => {
       if (!isCloudConfig(config)) {
-        return [
-          createClient({
-            accessToken: config.accessToken,
-            appSecret: config.appSecret ?? "",
-            phoneNumberId: config.phoneNumberId,
-          }),
-        ];
+        const client = createClient({
+          accessToken: config.accessToken,
+          appSecret: config.appSecret ?? "",
+          phoneNumberId: config.phoneNumberId,
+        });
+        setLineId(client, config.phoneNumberId);
+        return [client];
       }
 
       if (!(projectId && projectSecret)) {
@@ -86,6 +99,16 @@ export const whatsappBusiness = definePlatform(PLATFORM_ID, {
   },
 
   messages: ({ client }) => messages(client),
+
+  events: {
+    messageStatus: {
+      producer: ({ client }) => messageStatus(client),
+      buffer: {
+        maxBuffered: DEFAULT_STATUS_BUFFER_LIMIT,
+        preserve: (update: WhatsAppStatusUpdate) => update.status === "failed",
+      },
+    },
+  },
 
   send: async ({ space, content, client }) =>
     await send(client, space.id, content),

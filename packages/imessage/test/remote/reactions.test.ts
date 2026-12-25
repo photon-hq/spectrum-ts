@@ -198,6 +198,26 @@ describe("iMessage remote reactToMessage when the server returns the target", ()
 
     expect(cache.get("msg-guid")).toBe(original);
   });
+
+  it("does not copy the target's native fields onto the reaction", async () => {
+    const setReaction = vi.fn(() =>
+      Promise.resolve(
+        sdkMessage({
+          guid: "msg-guid",
+          isDelivered: true,
+          content: { text: "original text" },
+        } as Partial<SDKMessage>)
+      )
+    );
+    const remote = {
+      messages: { setReaction },
+    } as unknown as AdvancedIMessage;
+
+    const record = await reactToMessage(remote, "s1", target(), "👍");
+
+    expect(record).not.toHaveProperty("nativeText");
+    expect(record).not.toHaveProperty("isDelivered");
+  });
 });
 
 describe("iMessage remote toReactionMessages", () => {

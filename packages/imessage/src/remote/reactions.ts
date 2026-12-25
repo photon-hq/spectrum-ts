@@ -153,15 +153,11 @@ const tapbackTarget = (
       : undefined,
 });
 
-const reactionId = (
+const isTapbackMessage = (
   sentGuid: string,
   target: IMessageMessage,
-  targetGuid: string,
-  clientMessageId: string | undefined
-): string =>
-  sentGuid !== targetGuid && sentGuid !== target.id
-    ? sentGuid
-    : `${targetGuid}:reaction:out:${clientMessageId ?? randomUUID()}`;
+  targetGuid: string
+): boolean => sentGuid !== targetGuid && sentGuid !== target.id;
 
 export const reactToMessage = async (
   remote: AdvancedIMessage,
@@ -187,9 +183,20 @@ export const reactToMessage = async (
   // reaction content instead of using this id, because Apple removes
   // tapbacks via `setReaction(..., false)`, not by retracting the tapback
   // message itself.
+  // The target's native fields (delivery state, text, applied reactions)
+  // describe the original message, so they are only copied from a tapback.
+  if (!isTapbackMessage(sent.guid, target, guid)) {
+    return {
+      id: `${guid}:reaction:out:${clientMessageId ?? randomUUID()}`,
+      content: asProviderReaction(reaction, target),
+      direction: "outbound",
+      space: { id: spaceId },
+      timestamp: sent.dateCreated,
+    };
+  }
   return {
     ...toMessageMetadata(sent),
-    id: reactionId(sent.guid, target, guid, clientMessageId),
+    id: sent.guid,
     content: asProviderReaction(reaction, target),
     direction: "outbound",
     space: { id: spaceId },

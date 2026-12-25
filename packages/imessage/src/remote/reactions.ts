@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type {
   AdvancedIMessage,
   MessageEvent,
@@ -152,6 +153,16 @@ const tapbackTarget = (
       : undefined,
 });
 
+const reactionId = (
+  sentGuid: string,
+  target: IMessageMessage,
+  targetGuid: string,
+  clientMessageId: string | undefined
+): string =>
+  sentGuid !== targetGuid && sentGuid !== target.id
+    ? sentGuid
+    : `${targetGuid}:reaction:out:${clientMessageId ?? randomUUID()}`;
+
 export const reactToMessage = async (
   remote: AdvancedIMessage,
   spaceId: string,
@@ -168,14 +179,17 @@ export const reactToMessage = async (
     { ...opts, ...idempotencyOption(clientMessageId) }
   );
 
-  // `sent` is the real tapback message — its guid gives the reaction Message
-  // a durable identity. `unsendReaction` re-derives the original target and
-  // emoji from the reaction content instead of using this guid, because
-  // Apple removes tapbacks via `setReaction(..., false)`, not by retracting
-  // the tapback message itself.
+  // The server may answer with the tapback message or with the read-back
+  // target. Only a tapback guid can identify the reaction: reusing the
+  // target's guid would cache the reaction under the original message, and a
+  // later `getMessage` on that guid would return the reaction (ENG-6608).
+  // `unsendReaction` re-derives the original target and emoji from the
+  // reaction content instead of using this id, because Apple removes
+  // tapbacks via `setReaction(..., false)`, not by retracting the tapback
+  // message itself.
   return {
     ...toMessageMetadata(sent),
-    id: sent.guid,
+    id: reactionId(sent.guid, target, guid, clientMessageId),
     content: asProviderReaction(reaction, target),
     direction: "outbound",
     space: { id: spaceId },

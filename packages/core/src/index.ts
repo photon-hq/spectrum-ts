@@ -104,7 +104,7 @@ export type {
 } from "./platform/types";
 export { Spectrum, type SpectrumInstance } from "./spectrum";
 export type { Message } from "./types/message";
-export type { Space } from "./types/space";
+export type { SendOptions, Space } from "./types/space";
 export type { AgentSender, User } from "./types/user";
 export type {
   CloudPlatform,
@@ -123,6 +123,7 @@ export type {
   TokenData,
 } from "./utils/cloud";
 export { cloud, SpectrumCloudError } from "./utils/cloud";
+export { type CursorStore, fileCursorStore } from "./utils/cursor-store";
 export {
   SpectrumStartupCleanupError,
   UnsupportedError,

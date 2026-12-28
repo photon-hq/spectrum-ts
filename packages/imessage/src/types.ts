@@ -1,5 +1,5 @@
 import type { AdvancedIMessage } from "@photon-ai/advanced-imessage/grpc";
-import type { SchemaMessage } from "@spectrum-ts/core";
+import type { CursorStore, SchemaMessage } from "@spectrum-ts/core";
 import z from "zod";
 
 export interface RemoteClient {
@@ -42,8 +42,48 @@ export type IMessageHeartbeatHandler = (
   heartbeat: IMessageHeartbeat
 ) => void | Promise<void>;
 
+/**
+ * Reported when the server rejects a resume cursor (for example, because the
+ * process was offline past the server's event retention window). The provider
+ * deletes the rejected cursor when `cursorStore.delete` is implemented and
+ * resumes live.
+ */
+export interface IMessageCursorGap {
+  readonly cursor: string;
+  readonly error: unknown;
+  /** Stable cursor store key for this line and stream. */
+  readonly key: string;
+  /** Cloud instance ID, `"shared"`, or a stable key for an explicit client. */
+  readonly lineId: string;
+  readonly phone: string;
+  /** Undefined for explicit clients initialized without a Cloud project. */
+  readonly projectId: string | undefined;
+  readonly provider: "imessage";
+  readonly stream: "messages" | "polls" | "groups";
+}
+
+/** Observer failures are logged; returned promises are not awaited. */
+export type IMessageCursorGapHandler = (gap: IMessageCursorGap) => unknown;
+
+const isCursorStore = (value: unknown): value is CursorStore =>
+  typeof value === "object" &&
+  value !== null &&
+  typeof (value as { get?: unknown }).get === "function" &&
+  typeof (value as { set?: unknown }).set === "function" &&
+  ((value as { delete?: unknown }).delete === undefined ||
+    typeof (value as { delete?: unknown }).delete === "function");
+
 export const configSchema = z.strictObject({
   clients: clientEntry.or(z.array(clientEntry)).optional(),
+  cursorStore: z
+    .custom<CursorStore>(isCursorStore, {
+      message:
+        "cursorStore must implement get(key) and set(key, cursor), with an optional delete(key) function",
+    })
+    .optional(),
+  onCursorGap: z
+    .custom<IMessageCursorGapHandler>((value) => typeof value === "function")
+    .optional(),
   onHeartbeat: z
     .custom<IMessageHeartbeatHandler>((value) => typeof value === "function")
     .optional(),

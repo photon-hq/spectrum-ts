@@ -13,8 +13,8 @@ import type { ContentBuilder } from "./types";
  * `caption`, `subcaption`, `trailingCaption`, `trailingSubcaption`, or `image`
  * must be set so the bubble is not empty — `summary` is the fallback text shown
  * on surfaces that cannot render the card and is not a visible slot on its own.
- * `image` and `imageTitle` must be set together; `imageSubtitle` requires
- * `image`.
+ * `image` may be set on its own; `imageTitle` and `imageSubtitle` each require
+ * `image`, and iOS draws them over the artwork.
  */
 export const appLayoutSchema = z
   .object({
@@ -40,10 +40,9 @@ export const appLayoutSchema = z
     }
   )
   .refine(
-    (layout) =>
-      (layout.image === undefined) === (layout.imageTitle === undefined),
+    (layout) => layout.imageTitle === undefined || layout.image !== undefined,
     {
-      message: "layout.image and layout.imageTitle must be set together",
+      message: "layout.imageTitle requires layout.image",
       path: ["imageTitle"],
     }
   )
@@ -143,22 +142,10 @@ const buildLayout = (
   // The prominent name is the page title (e.g. "7-Eleven … | DoorDash"),
   // falling back to the site name and then the host so the card is never empty.
   const title = metadata.title ?? metadata.siteName ?? siteHost(url);
-  if (image) {
-    // `imageTitle` is mandatory whenever `image` is set — use the site name as
-    // the banner overlay (falling back to the title when there is no
-    // `og:site_name`). `summary` is the fallback shown where the card can't
-    // render.
-    return appLayoutSchema.parse({
-      caption: title,
-      subcaption: metadata.summary,
-      image,
-      imageTitle: metadata.siteName ?? title,
-      summary: title,
-    });
-  }
   return appLayoutSchema.parse({
     caption: title,
     subcaption: metadata.summary,
+    ...(image && { image }),
     summary: title,
   });
 };
@@ -167,8 +154,8 @@ const buildLayout = (
  * Construct an `app` content value.
  *
  * `url` is stored as a lazy accessor; `layout` is derived from the URL's Open
- * Graph / link metadata (title → caption, og:site_name → image overlay,
- * description → subcaption, og:image → JPEG-transcoded image) using the same
+ * Graph / link metadata (title → caption, description → subcaption, og:image →
+ * JPEG-transcoded image with no overlay text) using the same
  * machinery as `richlink`. A single metadata fetch is shared and memoized
  * across `url()` / `layout()`; fetch / parse failures resolve to a host-only
  * caption (no throw, no retry). Pass `options.layout` to supply an

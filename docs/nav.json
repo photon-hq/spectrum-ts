@@ -65,6 +65,7 @@
             "spectrum-ts/providers/imessage/connection-and-routing",
             "spectrum-ts/providers/imessage/messaging-features",
             "spectrum-ts/providers/imessage/messaging-features/message-effects",
+            "spectrum-ts/providers/imessage/messaging-features/safe-retries",
             "spectrum-ts/providers/imessage/messaging-features/chat-renaming",
             "spectrum-ts/providers/imessage/messaging-features/group-avatars",
             "spectrum-ts/providers/imessage/messaging-features/group-membership",

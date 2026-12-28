@@ -1,0 +1,65 @@
+---
+title: "iMessage safe retries"
+sidebarTitle: "Safe retries"
+description: "Retry a timed-out iMessage send without delivering it twice."
+---
+
+A send that times out on your side can still reach the recipient. Pass a
+`clientMessageId` so that a retry cannot deliver the same message twice:
+
+```ts
+const clientMessageId = crypto.randomUUID(); // store this with your job
+
+await space.send("Your order shipped", { clientMessageId });
+```
+
+It works the same way for every content type that produces a message, including
+`attachment(...)`, `poll(...)`, `group(...)`, `effect(...)`, and `reply(...)`:
+
+```ts
+import { attachment, poll } from "spectrum-ts";
+
+await space.send(attachment("/path/to/receipt.pdf"), {
+  clientMessageId: receiptId,
+});
+await space.send(poll("Lunch?", ["Yes", "No"]), { clientMessageId: pollId });
+```
+
+## Rules
+
+- **One ID per message.** Reuse an ID only to retry the same message. To send
+  several items, call `space.send` once per item, each with its own ID.
+- **Make IDs globally unique.** Use a UUID or a key that includes one. IDs are
+  remembered per phone number, and shared numbers serve many projects, so an ID
+  such as `"1"` can collide.
+- **Retry within one hour, from the same number.** After an hour the ID is
+  forgotten and a retry sends a new message.
+
+Edits, unsends, typing, and other signals that don't produce a message ignore
+the ID.
+
+## Handle a duplicate
+
+If the ID was already used, `space.send` throws an error whose `code` is
+`"duplicateMessage"`:
+
+```ts
+try {
+  await space.send(text, { clientMessageId });
+} catch (error) {
+  if ((error as { code?: string }).code !== "duplicateMessage") {
+    throw error;
+  }
+  // Don't resend with a new ID.
+}
+```
+
+This means an earlier attempt was sent, or that its outcome could not be
+confirmed. It does not prove delivery. Check the conversation before deciding
+to send the message again. If the earlier attempt definitely failed, its ID is
+released and the retry sends normally.
+
+<Note>
+  Other providers currently ignore `clientMessageId`, so a retry there sends
+  the message again.
+</Note>

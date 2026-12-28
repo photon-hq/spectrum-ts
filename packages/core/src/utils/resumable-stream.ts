@@ -1,4 +1,9 @@
 import { createLogger, type LogAttrs } from "@photon-ai/otel";
+import {
+  type CursorIdleControl,
+  type CursorPersistenceOptions,
+  createCursorPersistence,
+} from "./cursor-persistence";
 import { type ManagedStream, stream } from "./stream";
 import { errorAttrs } from "./telemetry";
 
@@ -35,12 +40,14 @@ export interface FetchMissedOptions {
 export interface ResumableOrderedStreamOptions<TLive, TMissed, TOutput> {
   bufferLimit?: number;
   catchUpPageSize?: number;
+  /** Optional durable persistence for the stream's resume cursor across restarts. */
+  cursor?: CursorPersistenceOptions;
   /** Raw event provenance before mapping; exclude payloads, phones, and secrets. */
   eventDiagnosticAttrs?: (event: TLive | TMissed) => LogAttrs;
   fetchMissed: (
     cursor: string,
     options: FetchMissedOptions
-  ) => AsyncIterable<TMissed>;
+  ) => CloseableAsyncIterable<TMissed>;
   initialRetryDelayMs?: number;
   /**
    * Recognizes a `fetchMissed` failure that means the server rejected the
@@ -54,6 +61,12 @@ export interface ResumableOrderedStreamOptions<TLive, TMissed, TOutput> {
   /** Log provenance, e.g. "imessage.messages:+1555…". */
   label?: string;
   maxRetryDelayMs?: number;
+  /**
+   * Invoked when the server rejects a resume cursor and the stream drops it to
+   * resume live. Errors thrown or rejected promises are logged and swallowed so
+   * observers can never interrupt delivery.
+   */
+  onCursorRejected?: (cursor: string, error: unknown) => unknown;
   processLive: (event: TLive) => Promise<ResumableStreamItem<TOutput>>;
   processMissed: (event: TMissed) => Promise<ResumableStreamItem<TOutput>>;
   /**
@@ -86,11 +99,16 @@ class LiveBufferOverflowError extends RetryableStreamError {
 }
 
 // Sentinel for a server-rejected resume cursor: the only recovery is to drop
-// the cursor, accept the event gap, and resume live.
+// the cursor, accept the event gap, and resume live. Carries the rejected
+// cursor explicitly because items yielded before rejection can advance
+// `lastCursor`.
 class CursorRejectedError extends Error {
-  constructor(cause: unknown) {
+  readonly cursor: string;
+
+  constructor(cursor: string, cause: unknown) {
     super("Server rejected resume cursor", { cause });
     this.name = "CursorRejectedError";
+    this.cursor = cursor;
   }
 }
 
@@ -104,6 +122,8 @@ const closeIterable = async <T>(
 };
 
 const ignoreCleanupError = () => undefined;
+
+const MISSED_CANCELLED = Symbol("missed-cancelled");
 
 // A recover hook (e.g. an auth-token re-mint) that never settles must not
 // freeze the reconnect loop or leave close() waiting on the pump forever. Cap
@@ -143,17 +163,22 @@ const jitterDelay = (delayMs: number): number =>
 // so a processMissed/live error can never masquerade as a cursor rejection.
 async function* throwOnCursorRejection<T>(
   source: AsyncIterable<T>,
+  cursor: string,
   isCursorRejected: (error: unknown) => boolean
 ): AsyncGenerator<T> {
   try {
     yield* source;
   } catch (error) {
-    throw isCursorRejected(error) ? new CursorRejectedError(error) : error;
+    throw isCursorRejected(error)
+      ? new CursorRejectedError(cursor, error)
+      : error;
   }
 }
 
+const NUMERIC_CURSOR = /^\d+$/;
+
 const numericCursor = (cursor: string | undefined): number | undefined => {
-  if (!cursor) {
+  if (!(cursor && NUMERIC_CURSOR.test(cursor))) {
     return;
   }
   const value = Number(cursor);
@@ -192,15 +217,21 @@ export const resumableOrderedStream = <TLive, TMissed, TOutput>(
     const jitter = options.jitter ?? jitterDelay;
     const recoverTimeoutMs = options.recoverTimeoutMs ?? RECOVER_TIMEOUT_MS;
     const label = options.label;
+    const cursorConfig = options.cursor;
 
     let activeLive: CloseableAsyncIterable<TLive> | undefined;
+    let activeMissed: CloseableAsyncIterable<TMissed> | undefined;
+    let cancelMissed: (() => void) | undefined;
     let closed = false;
     let failedAttempts = 0;
+    let inHealthyLive = false;
+    let isIdleReported = false;
     // The `failedAttempts` value at which `recover` last ran, so the hook fires
     // at most once per `PERSISTENT_FAILURE_ERROR_THRESHOLD` window instead of on
     // every retry. Reset on recovery so a later outage triggers it again.
     let lastRecoverAttempt = 0;
     let lastCursor: string | undefined;
+    let processingItem = false;
     let retryDelayMs = initialRetryDelayMs;
     let sleepTimer: ReturnType<typeof setTimeout> | undefined;
     let pendingTimer: ReturnType<typeof setTimeout> | undefined;
@@ -211,6 +242,9 @@ export const resumableOrderedStream = <TLive, TMissed, TOutput>(
     const streamId =
       globalThis.crypto?.randomUUID?.() ??
       `s_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+    const persistence = cursorConfig
+      ? createCursorPersistence(cursorConfig, { label, log, streamId })
+      : undefined;
 
     const baseStreamAttrs = (phase: StreamPhase): LogAttrs => ({
       "spectrum.stream.id": streamId,
@@ -234,6 +268,35 @@ export const resumableOrderedStream = <TLive, TMissed, TOutput>(
       failedAttempts = 0;
     };
 
+    const notifyCursorRejected = (
+      rejectedCursor: string,
+      cause: unknown
+    ): void => {
+      const callback = options.onCursorRejected;
+      if (!callback) {
+        return;
+      }
+      const logCallbackFailure = (callbackError: unknown) => {
+        log.warn(
+          "cursor rejection callback failed",
+          {
+            "spectrum.stream.id": streamId,
+            "spectrum.stream.label": label,
+            "spectrum.stream.cursor": rejectedCursor,
+            ...errorAttrs(callbackError),
+          },
+          callbackError
+        );
+      };
+      try {
+        Promise.resolve(callback(rejectedCursor, cause)).catch(
+          logCallbackFailure
+        );
+      } catch (callbackError) {
+        logCallbackFailure(callbackError);
+      }
+    };
+
     const advanceCursor = (
       cursor: string | undefined,
       clearDelivered: boolean
@@ -249,6 +312,43 @@ export const resumableOrderedStream = <TLive, TMissed, TOutput>(
       if (clearDelivered) {
         deliveredSinceCursor.clear();
       }
+      persistence?.save(cursor);
+      try {
+        Promise.resolve(cursorConfig?.onAdvance?.(cursor)).catch(
+          ignoreCleanupError
+        );
+      } catch {
+        // Observer errors must not disrupt delivery.
+      }
+    };
+
+    const idleControl: CursorIdleControl = {
+      advanceIdleCursor: (cursor: string) => {
+        if (closed || !inHealthyLive || processingItem) {
+          return;
+        }
+        advanceCursor(cursor, false);
+      },
+    };
+
+    const syncIdleState = (): void => {
+      const nextIdle = !closed && inHealthyLive && !processingItem;
+      if (nextIdle === isIdleReported) {
+        return;
+      }
+      isIdleReported = nextIdle;
+      try {
+        Promise.resolve(
+          cursorConfig?.onIdleState?.(nextIdle, idleControl)
+        ).catch(ignoreCleanupError);
+      } catch {
+        // Coordinator errors must not disrupt delivery.
+      }
+    };
+
+    const setHealthyLive = (value: boolean): void => {
+      inHealthyLive = value;
+      syncIdleState();
     };
 
     const diagnosticAttrs = (
@@ -331,19 +431,32 @@ export const resumableOrderedStream = <TLive, TMissed, TOutput>(
       clearOnCursorAdvance: boolean,
       attrs: LogAttrs | undefined
     ) => {
-      const item = await observePending("mapping", attrs, map);
-      const alreadyDelivered = deliveredSinceCursor.has(item.id);
-      if (!alreadyDelivered) {
-        for (const value of item.values) {
-          await observePending("emit", attrs, () => emit(value));
+      processingItem = true;
+      syncIdleState();
+      try {
+        const item = await observePending("mapping", attrs, map);
+        const alreadyDelivered = deliveredSinceCursor.has(item.id);
+        if (!alreadyDelivered) {
+          for (const value of item.values) {
+            await observePending("emit", attrs, () => emit(value));
+          }
         }
+        // If close() tore down the stream while emit() was parked waiting on the
+        // consumer, the value was never handed off — leave lastCursor behind it
+        // so the next process replays it.
+        if (closed) {
+          return item;
+        }
+        advanceCursor(item.cursor, clearOnCursorAdvance);
+        deliveredSinceCursor.add(item.id);
+        if (resetRetry) {
+          noteRecovery();
+        }
+        return item;
+      } finally {
+        processingItem = false;
+        syncIdleState();
       }
-      advanceCursor(item.cursor, clearOnCursorAdvance);
-      deliveredSinceCursor.add(item.id);
-      if (resetRetry) {
-        noteRecovery();
-      }
-      return item;
     };
 
     const isCursorRejected = (error: unknown): boolean =>
@@ -402,8 +515,11 @@ export const resumableOrderedStream = <TLive, TMissed, TOutput>(
         ),
       };
       if (error instanceof CursorRejectedError) {
+        const rejectedCursor = error.cursor;
         lastCursor = undefined;
         deliveredSinceCursor.clear();
+        persistence?.clear();
+        notifyCursorRejected(rejectedCursor, error.cause);
         log.warn(
           "resume cursor rejected; accepting event gap and resuming live",
           attrs,
@@ -463,17 +579,25 @@ export const resumableOrderedStream = <TLive, TMissed, TOutput>(
     const consumeLive = async (): Promise<void> => {
       const live = options.subscribeLive(lastCursor);
       activeLive = live;
+      setHealthyLive(true);
       try {
         for await (const event of live) {
+          if (closed) {
+            return;
+          }
           await processItem(
             () => options.processLive(event),
             true,
             true,
             diagnosticAttrs(live, event, "live")
           );
+          if (closed) {
+            return;
+          }
         }
         throw new RetryableStreamError("Live stream ended");
       } finally {
+        setHealthyLive(false);
         if (activeLive === live) {
           activeLive = undefined;
         }
@@ -500,19 +624,28 @@ export const resumableOrderedStream = <TLive, TMissed, TOutput>(
       liveBuffer: TLive[]
     ) => {
       let liveError: unknown;
+      const handleLiveEvent = async (event: TLive): Promise<void> => {
+        if (isBuffering()) {
+          bufferLiveEvent(liveBuffer, event);
+          return;
+        }
+        await processItem(
+          () => options.processLive(event),
+          true,
+          true,
+          diagnosticAttrs(live, event, "live")
+        );
+      };
       const pump = (async () => {
         try {
           for await (const event of live) {
-            if (isBuffering()) {
-              bufferLiveEvent(liveBuffer, event);
-              continue;
+            if (closed) {
+              return;
             }
-            await processItem(
-              () => options.processLive(event),
-              true,
-              true,
-              diagnosticAttrs(live, event, "live")
-            );
+            await handleLiveEvent(event);
+            if (closed) {
+              return;
+            }
           }
           throw new RetryableStreamError("Live stream ended");
         } catch (error) {
@@ -530,20 +663,45 @@ export const resumableOrderedStream = <TLive, TMissed, TOutput>(
       getLiveError: () => unknown,
       live: CloseableAsyncIterable<TLive>
     ) => {
-      const missed = throwOnCursorRejection(
-        options.fetchMissed(cursor, { limit: catchUpPageSize }),
-        isCursorRejected
-      );
-      for await (const event of missed) {
+      const source = options.fetchMissed(cursor, { limit: catchUpPageSize });
+      activeMissed = source;
+      const missed = throwOnCursorRejection(source, cursor, isCursorRejected);
+      const iter = missed[Symbol.asyncIterator]();
+      const cancelled = new Promise<typeof MISSED_CANCELLED>((resolve) => {
+        cancelMissed = () => resolve(MISSED_CANCELLED);
+      });
+      try {
+        while (!closed) {
+          const nextStep = iter.next();
+          nextStep.catch(ignoreCleanupError);
+          const step = await Promise.race([nextStep, cancelled]);
+          if (closed || step === MISSED_CANCELLED) {
+            return;
+          }
+          if (step.done) {
+            break;
+          }
+          throwLiveError(getLiveError());
+          await processItem(
+            () => options.processMissed(step.value),
+            false,
+            false,
+            diagnosticAttrs(live, step.value, "catch-up")
+          );
+        }
         throwLiveError(getLiveError());
-        await processItem(
-          () => options.processMissed(event),
-          false,
-          false,
-          diagnosticAttrs(live, event, "catch-up")
-        );
+      } finally {
+        cancelMissed = undefined;
+        if (activeMissed === source) {
+          activeMissed = undefined;
+        }
+        await closeIterable(source).catch(ignoreCleanupError);
+        if (closed) {
+          iter.return(undefined).catch(ignoreCleanupError);
+        } else {
+          await iter.return(undefined).catch(ignoreCleanupError);
+        }
       }
-      throwLiveError(getLiveError());
     };
 
     const flushLiveBuffer = async (
@@ -558,6 +716,9 @@ export const resumableOrderedStream = <TLive, TMissed, TOutput>(
       // async work runs on one thread, so this loop intentionally observes
       // newly buffered events before switching back to direct live delivery.
       while (index < liveBuffer.length) {
+        if (closed) {
+          return;
+        }
         throwLiveError(getLiveError());
         const event = liveBuffer[index];
         if (event === undefined) {
@@ -608,10 +769,12 @@ export const resumableOrderedStream = <TLive, TMissed, TOutput>(
           live
         );
         noteRecovery();
+        setHealthyLive(true);
 
         await livePump.pump;
         throwLiveError(livePump.getError());
       } finally {
+        setHealthyLive(false);
         buffering = false;
         if (activeLive === live) {
           activeLive = undefined;
@@ -621,7 +784,15 @@ export const resumableOrderedStream = <TLive, TMissed, TOutput>(
       }
     };
 
+    const loadInitialCursor = async (): Promise<void> => {
+      const loadedCursor = await persistence?.load();
+      if (!closed && loadedCursor !== undefined) {
+        lastCursor = loadedCursor;
+      }
+    };
+
     const run = async () => {
+      await loadInitialCursor();
       while (!closed) {
         const phase: StreamPhase = lastCursor ? "catch-up" : "live";
         try {
@@ -660,10 +831,17 @@ export const resumableOrderedStream = <TLive, TMissed, TOutput>(
 
     return async () => {
       closed = true;
+      syncIdleState();
       clearTimeout(pendingTimer);
       pendingTimer = undefined;
+      persistence?.cancelLoad();
+      cancelMissed?.();
       cancelSleep();
-      await closeIterable(activeLive);
+      await Promise.all([
+        closeIterable(activeLive).catch(ignoreCleanupError),
+        closeIterable(activeMissed).catch(ignoreCleanupError),
+      ]);
       await pump.catch(ignoreCleanupError);
+      await persistence?.flush(lastCursor);
     };
   });

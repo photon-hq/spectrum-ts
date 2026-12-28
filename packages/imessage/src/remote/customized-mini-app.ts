@@ -6,6 +6,7 @@ import type {
 import type { Content } from "@spectrum-ts/core";
 import type { ProviderMessageRecord } from "@spectrum-ts/core/authoring";
 import type { CustomizedMiniApp } from "../content/customized-mini-app";
+import { idempotencyOption } from "./idempotency";
 import { toChatGuid } from "./ids";
 
 const toProviderRecord = (
@@ -33,10 +34,15 @@ const toProviderRecord = (
 export const sendCustomizedMiniApp = async (
   remote: AdvancedIMessage,
   spaceId: string,
-  content: CustomizedMiniApp
+  content: CustomizedMiniApp,
+  clientMessageId?: string
 ): Promise<ProviderMessageRecord> => {
   const chat = toChatGuid(spaceId);
-  const result = await remote.messages.sendCustomizedMiniApp(chat, content);
+  const result = await remote.messages.sendCustomizedMiniApp(
+    chat,
+    content,
+    idempotencyOption(clientMessageId)
+  );
   return toProviderRecord(result, content, spaceId);
 };
 

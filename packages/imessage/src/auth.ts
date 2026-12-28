@@ -238,7 +238,7 @@ export async function createCloudClients(
       const address =
         process.env.SPECTRUM_IMESSAGE_ADDRESS ??
         "imessage.spectrum.photon.codes:443";
-      entries.push({
+      const entry: RemoteClient = {
         phone: SHARED_PHONE,
         client: createGrpcClient({
           address,
@@ -254,7 +254,9 @@ export async function createCloudClients(
             return (tokenData as SharedTokenData).token;
           },
         }),
-      });
+      };
+      setLineId(entry, SHARED_PHONE);
+      entries.push(entry);
 
       return entries;
     }

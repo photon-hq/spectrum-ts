@@ -72,6 +72,8 @@ const STREAM_CLOSE_TIMEOUT_MS = 5000;
 
 const lifecycleLog = createLogger("spectrum.lifecycle");
 
+const messageLog = createLogger("spectrum.message");
+
 const ignoreCleanupError = () => undefined;
 
 // ---------------------------------------------------------------------------
@@ -524,12 +526,30 @@ export async function Spectrum<
     return adaptIterable<ProviderMessageRecord, [Space, Message]>(
       raw,
       async (record, emit) => {
-        const tuples = await resolveRecordToMessages(record, {
-          client,
-          config,
-          definition,
-          store,
-        });
+        // Building a message only reads the record already in memory, so a
+        // failure here fails the same way every time. Skip the record instead
+        // of ending the stream, or one bad record stops every later message.
+        let tuples: [Space, Message][];
+        try {
+          tuples = await resolveRecordToMessages(record, {
+            client,
+            config,
+            definition,
+            store,
+          });
+        } catch (error) {
+          messageLog.warn(
+            "skipping inbound message that failed to build",
+            {
+              "spectrum.provider": definition.name,
+              "spectrum.message.id": record.id,
+              ...errorAttrs(error),
+            },
+            error
+          );
+          return;
+        }
+
         for (const tuple of tuples) {
           await emit(tuple);
         }

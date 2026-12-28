@@ -24,6 +24,7 @@ import type {
 import { getIcon as getRemoteIcon, setIcon as setRemoteIcon } from "./avatar";
 import { setBackground as setRemoteBackground } from "./background";
 import { shareContactCard as shareRemoteContactCard } from "./contact-card";
+import type { IMessageCursorOptions } from "./cursor";
 import {
   sendCustomizedMiniApp as sendRemoteCustomizedMiniApp,
   updateCustomizedMiniApp as updateRemoteCustomizedMiniApp,
@@ -63,9 +64,16 @@ export const messages = (
   clients: RemoteClient[],
   projectConfig: ProjectData | undefined,
   profileSyncGate?: ProfileSyncGate | undefined,
-  onHeartbeat?: IMessageHeartbeatHandler
+  onHeartbeat?: IMessageHeartbeatHandler,
+  cursorOptions?: IMessageCursorOptions
 ): ManagedStream<IMessageMessage> =>
-  remoteMessages(clients, projectConfig, profileSyncGate, onHeartbeat);
+  remoteMessages(
+    clients,
+    projectConfig,
+    profileSyncGate,
+    onHeartbeat,
+    cursorOptions
+  );
 
 export const setBackground = async (
   remote: AdvancedIMessage,
@@ -76,9 +84,10 @@ export const setBackground = async (
 export const sendCustomizedMiniApp = async (
   remote: AdvancedIMessage,
   spaceId: string,
-  content: CustomizedMiniApp
+  content: CustomizedMiniApp,
+  clientMessageId?: string
 ): Promise<ProviderMessageRecord> =>
-  sendRemoteCustomizedMiniApp(remote, spaceId, content);
+  sendRemoteCustomizedMiniApp(remote, spaceId, content, clientMessageId);
 
 export const updateCustomizedMiniApp = async (
   remote: AdvancedIMessage,
@@ -165,24 +174,27 @@ export const stopTyping = async (
 export const send = async (
   remote: AdvancedIMessage,
   spaceId: string,
-  content: Content
+  content: Content,
+  clientMessageId?: string
 ): Promise<ProviderMessageRecord> =>
-  sendRemoteMessage(remote, spaceId, content);
+  sendRemoteMessage(remote, spaceId, content, clientMessageId);
 
 export const sendStreamText = async (
   remote: AdvancedIMessage,
   spaceId: string,
-  content: StreamText
+  content: StreamText,
+  clientMessageId?: string
 ): Promise<ProviderMessageRecord> =>
-  sendRemoteStreamText(remote, spaceId, content);
+  sendRemoteStreamText(remote, spaceId, content, clientMessageId);
 
 export const replyToMessage = async (
   remote: AdvancedIMessage,
   spaceId: string,
   msgId: string,
-  content: Content
+  content: Content,
+  clientMessageId?: string
 ): Promise<ProviderMessageRecord> =>
-  replyToRemoteMessage(remote, spaceId, msgId, content);
+  replyToRemoteMessage(remote, spaceId, msgId, content, clientMessageId);
 
 export const editMessage = async (
   remote: AdvancedIMessage,
@@ -195,9 +207,10 @@ export const reactToMessage = async (
   remote: AdvancedIMessage,
   spaceId: string,
   target: IMessageMessage,
-  reaction: string
+  reaction: string,
+  clientMessageId?: string
 ): Promise<ProviderMessageRecord> =>
-  reactToRemoteMessage(remote, spaceId, target, reaction);
+  reactToRemoteMessage(remote, spaceId, target, reaction, clientMessageId);
 
 export const unsendMessage = async (
   remote: AdvancedIMessage,

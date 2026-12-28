@@ -346,6 +346,26 @@ describe("curated Advanced iMessage metadata", () => {
     });
   });
 
+  it("drops a negative part index", () => {
+    const native = completeAdvancedMessage();
+    const metadata = toMessageMetadata({
+      ...native,
+      appliedReactions: native.appliedReactions?.map((applied) => ({
+        ...applied,
+        targetPartIndex: -1,
+      })),
+      placedStickers: native.placedStickers?.map((placed) => ({
+        ...placed,
+        targetPartIndex: -1,
+      })),
+      reactionTargetPartIndex: -1,
+    });
+
+    expect(metadata.appliedReactions[0]?.targetPartIndex).toBeUndefined();
+    expect(metadata.placedStickers[0]?.targetPartIndex).toBeUndefined();
+    expect(metadata.reactionRecord?.targetPartIndex).toBeUndefined();
+  });
+
   it("maps classification and multipart state", () => {
     expect(toMessageMetadata(completeAdvancedMessage())).toMatchObject({
       groupTitle: "Current title",

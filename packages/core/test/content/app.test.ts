@@ -23,7 +23,7 @@ const fetchImage = vi.fn((_url: string) =>
 
 vi.doMock("@/utils/link-metadata", () => ({ fetchLinkMetadata, fetchImage }));
 
-const { app } = await import("@/content/app");
+const { app, appLayoutSchema } = await import("@/content/app");
 
 const buildApp = async (
   url: Parameters<typeof app>[0],
@@ -35,6 +35,41 @@ const buildApp = async (
   }
   return content;
 };
+
+describe("appLayoutSchema", () => {
+  it("accepts an image without an imageTitle", () => {
+    const result = appLayoutSchema.safeParse({ image: JPEG_BYTES });
+    expect(result.success).toBe(true);
+  });
+
+  it("rejects an imageTitle without an image", () => {
+    const result = appLayoutSchema.safeParse({
+      caption: "Caption",
+      imageTitle: "Title",
+    });
+    expect(result.success).toBe(false);
+    expect(result.error?.issues[0]).toMatchObject({
+      message: "layout.imageTitle requires layout.image",
+      path: ["imageTitle"],
+    });
+  });
+
+  it("rejects an imageSubtitle without an image", () => {
+    const result = appLayoutSchema.safeParse({
+      caption: "Caption",
+      imageSubtitle: "Subtitle",
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it("accepts an image with an imageTitle", () => {
+    const result = appLayoutSchema.safeParse({
+      image: JPEG_BYTES,
+      imageTitle: "Title",
+    });
+    expect(result.success).toBe(true);
+  });
+});
 
 describe("app content — consumable url", () => {
   it("resolves a string url", async () => {
@@ -68,15 +103,16 @@ describe("app content — consumable url", () => {
 });
 
 describe("app content — layout parsed from url", () => {
-  it("uses the page title as the caption, with site name overlaid on the banner", async () => {
+  it("uses the page title as the caption and sends the image with no overlay text", async () => {
     fetchLinkMetadata.mockClear();
     fetchImage.mockClear();
     const content = await buildApp("https://example.com/store");
     const layout = await content.layout();
     expect(layout.caption).toBe("7-Eleven (527 Sutter Street)");
     expect(layout.subcaption).toBe("Convenience, delivered");
-    expect(layout.imageTitle).toBe("DoorDash");
     expect(layout.image).toEqual(JPEG_BYTES);
+    expect(layout.imageTitle).toBeUndefined();
+    expect(layout.imageSubtitle).toBeUndefined();
   });
 
   it("routes the og:image through the JPEG proxy", async () => {

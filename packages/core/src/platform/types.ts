@@ -3,7 +3,7 @@ import type z from "zod";
 import type { AvatarData } from "../content/avatar";
 import type { Content } from "../content/types";
 import type { Message } from "../types/message";
-import type { Space } from "../types/space";
+import type { SendOptions, Space } from "../types/space";
 import type { User } from "../types/user";
 import type { ProjectData } from "../utils/cloud";
 import type { Store } from "../utils/store";
@@ -422,11 +422,16 @@ export interface PlatformDef<
    * returns `undefined` only for fire-and-forget control signals (typing,
    * edits, renames, avatars, unsends) on platforms that don't return ids.
    *
+   * `options` carries the caller's per-call `SendOptions`. Forward
+   * `options.clientMessageId` when the platform deduplicates sends by a
+   * client-supplied key; ignore it otherwise.
+   *
    * One of the two universal platform contracts (along with `messages`).
    */
   send: (_: {
     space: _ResolvedSpace & SpaceRef;
     content: Content;
+    options?: SendOptions;
     client: NoInferClient<_Client>;
     config: z.infer<_ConfigSchema>;
     store: Store;

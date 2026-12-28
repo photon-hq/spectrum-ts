@@ -64,6 +64,11 @@ export type {
 } from "./platform/types";
 // Generic translation helpers (from `utils/`).
 export { ensureM4a } from "./utils/audio";
+export type {
+  CursorIdleControl,
+  CursorPersistenceOptions,
+} from "./utils/cursor-persistence";
+export type { CursorStore } from "./utils/cursor-store";
 // Config env-var fallback — wrap a config-field schema so an omitted field
 // falls back to `process.env[envKey]` (explicit value always wins). `envFor`
 // builds the `SPECTRUM_<CHANNEL>_<KEY>` name from its parts.

@@ -93,6 +93,12 @@ const toReaction = (reaction: MessageReaction): IMessageReaction => ({
   kind: reaction.kind,
 });
 
+// Apple can report a negative part index (seen: -1) and we don't know what it
+// means. The schema only accepts >= 0, so drop it; the server reads a missing
+// index as part 0.
+const toPartIndex = (index: number | undefined): number | undefined =>
+  index !== undefined && index >= 0 ? index : undefined;
+
 const toAppliedReaction = (
   applied: MessageAppliedReaction
 ): IMessageAppliedReaction => ({
@@ -101,7 +107,7 @@ const toAppliedReaction = (
   messageGuid: applied.messageGuid,
   reaction: toReaction(applied.reaction),
   sender: applied.sender ? toServiceAddress(applied.sender) : undefined,
-  targetPartIndex: applied.targetPartIndex,
+  targetPartIndex: toPartIndex(applied.targetPartIndex),
 });
 
 const toStickerPlacement = (
@@ -125,7 +131,7 @@ const toPlacedSticker = (
     : undefined,
   sender: placed.sender ? toServiceAddress(placed.sender) : undefined,
   sticker: placed.sticker ? toAttachmentMetadata(placed.sticker) : undefined,
-  targetPartIndex: placed.targetPartIndex,
+  targetPartIndex: toPartIndex(placed.targetPartIndex),
 });
 
 const toReactionRecord = (
@@ -138,7 +144,7 @@ const toReactionRecord = (
     reaction: toReaction(message.reaction),
     selected: message.reactionSelected,
     targetGuid: message.reactionTargetGuid,
-    targetPartIndex: message.reactionTargetPartIndex,
+    targetPartIndex: toPartIndex(message.reactionTargetPartIndex),
   };
 };
 

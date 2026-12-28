@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   type AdvancedIMessage,
   createGrpcClient,
@@ -23,10 +24,12 @@ import {
 import type { ProviderMessageRecord } from "@spectrum-ts/core/authoring";
 
 // `read` is universal framework content now (it was iMessage-only before
-// 5.0.0). Re-exported here so existing imessage-scoped imports keep
-// compiling — prefer importing from `spectrum-ts`.
+// 5.0.0) and stays re-exported for backward compatibility. `CursorStore` and
+// `fileCursorStore` are re-exported alongside `imessage` so callers importing
+// only `@spectrum-ts/imessage` can configure `imessage.config({ cursorStore })`
+// without a second import.
 // biome-ignore lint/performance/noBarrelFile: provider entrypoint exports its public helpers
-export { read } from "@spectrum-ts/core";
+export { type CursorStore, fileCursorStore, read } from "@spectrum-ts/core";
 export { type BackgroundInput, background } from "./content/background";
 export { type ContactCard, nativeContactCard } from "./content/contact-card";
 export {
@@ -39,6 +42,8 @@ export { effect, type IMessageMessageEffect } from "./content/effect";
 export type {
   IMessageAppliedReaction,
   IMessageAttachmentMetadata,
+  IMessageCursorGap,
+  IMessageCursorGapHandler,
   IMessageHeartbeat,
   IMessageHeartbeatHandler,
   IMessageMention,
@@ -69,6 +74,7 @@ import {
   isCustomizedMiniApp,
 } from "./content/customized-mini-app";
 import { messageEffects } from "./content/effect";
+import { setLineId } from "./lines";
 import { IMESSAGE_PLATFORM } from "./platform";
 import {
   addParticipants as remoteAddParticipants,
@@ -259,13 +265,14 @@ const handleUnsend = async (
 const handleStreamText = async (
   client: IMessageClient,
   space: { id: string; phone: string; type: "dm" | "group" },
-  content: StreamText
+  content: StreamText,
+  clientMessageId: string | undefined
 ): Promise<ProviderMessageRecord> => {
   const remote = await clientForPhone(client, space.phone);
   return cacheRemoteOutbound(
     remote,
     space,
-    await remoteSendStreamText(remote, space.id, content)
+    await remoteSendStreamText(remote, space.id, content, clientMessageId)
   );
 };
 
@@ -281,13 +288,19 @@ const handleBackground = async (
 const handleCustomizedMiniApp = async (
   client: IMessageClient,
   space: { id: string; phone: string; type: "dm" | "group" },
-  content: CustomizedMiniApp
+  content: CustomizedMiniApp,
+  clientMessageId: string | undefined
 ): Promise<ProviderMessageRecord> => {
   const remote = await clientForPhone(client, space.phone);
   return cacheRemoteOutbound(
     remote,
     space,
-    await remoteSendCustomizedMiniApp(remote, space.id, content)
+    await remoteSendCustomizedMiniApp(
+      remote,
+      space.id,
+      content,
+      clientMessageId
+    )
   );
 };
 
@@ -299,7 +312,8 @@ const handleCustomizedMiniApp = async (
 const handleApp = async (
   client: IMessageClient,
   space: { id: string; phone: string; type: "dm" | "group" },
-  content: App
+  content: App,
+  clientMessageId: string | undefined
 ): Promise<ProviderMessageRecord> => {
   const url = await content.url();
   const layout = await content.layout();
@@ -310,7 +324,8 @@ const handleApp = async (
     await remoteSendCustomizedMiniApp(
       remote,
       space.id,
-      toSpectrumMiniApp(url, layout, content.live)
+      toSpectrumMiniApp(url, layout, content.live),
+      clientMessageId
     )
   );
 };
@@ -502,8 +517,9 @@ const definedIMessage = defineCorePlatform(IMESSAGE_PLATFORM, {
           const entries = Array.isArray(config.clients)
             ? config.clients
             : [config.clients];
+          const seenExplicitKeys = new Map<string, number>();
           for (const e of entries) {
-            clients.push({
+            const entry = {
               phone: e.phone,
               client: createGrpcClient({
                 address: e.address,
@@ -515,7 +531,15 @@ const definedIMessage = defineCorePlatform(IMESSAGE_PLATFORM, {
                 tls: true,
                 token: e.token,
               }),
-            });
+            };
+            const baseKey = `explicit-${createHash("sha256")
+              .update(`${e.address}\0${e.phone}`)
+              .digest("hex")
+              .slice(0, 16)}`;
+            const count = (seenExplicitKeys.get(baseKey) ?? 0) + 1;
+            seenExplicitKeys.set(baseKey, count);
+            setLineId(entry, count === 1 ? baseKey : `${baseKey}#${count}`);
+            clients.push(entry);
           }
         } else if (projectId && projectSecret) {
           clients = await createCloudClients(projectId, projectSecret, signal);
@@ -658,10 +682,17 @@ const definedIMessage = defineCorePlatform(IMESSAGE_PLATFORM, {
       client,
       projectConfig,
       getProfileSyncGate(client),
-      config.onHeartbeat
+      config.onHeartbeat,
+      config.cursorStore || config.onCursorGap
+        ? {
+            cursorStore: config.cursorStore,
+            onCursorGap: config.onCursorGap,
+          }
+        : undefined
     ),
 
-  send: async ({ space, content, client }) => {
+  send: async ({ space, content, client, options }) => {
+    const clientMessageId = options?.clientMessageId;
     if (content.type === "reply") {
       const remote = await remoteForMessageTarget(
         client,
@@ -677,7 +708,8 @@ const definedIMessage = defineCorePlatform(IMESSAGE_PLATFORM, {
           remote,
           space.id,
           content.target.id,
-          content.content
+          content.content,
+          clientMessageId
         )
       );
     }
@@ -699,7 +731,8 @@ const definedIMessage = defineCorePlatform(IMESSAGE_PLATFORM, {
           remote,
           space.id,
           content.target as unknown as IMessageMessage,
-          content.emoji
+          content.emoji,
+          clientMessageId
         )
       );
     }
@@ -716,7 +749,7 @@ const definedIMessage = defineCorePlatform(IMESSAGE_PLATFORM, {
       return;
     }
     if (content.type === "streamText") {
-      return await handleStreamText(client, space, content);
+      return await handleStreamText(client, space, content, clientMessageId);
     }
     if (content.type === "rename") {
       await handleRename(client, space, content);
@@ -746,7 +779,7 @@ const definedIMessage = defineCorePlatform(IMESSAGE_PLATFORM, {
       return;
     }
     if (content.type === "app") {
-      return await handleApp(client, space, content);
+      return await handleApp(client, space, content, clientMessageId);
     }
     // iMessage-only fire-and-forget signals (`background`, `contactCard`) that
     // live outside the universal `Content` union — see the helper.
@@ -756,13 +789,18 @@ const definedIMessage = defineCorePlatform(IMESSAGE_PLATFORM, {
     // Also iMessage-only, but unlike the fire-and-forget signals above it
     // produces a real message — return the record rather than no id.
     if (isCustomizedMiniApp(content)) {
-      return await handleCustomizedMiniApp(client, space, content);
+      return await handleCustomizedMiniApp(
+        client,
+        space,
+        content,
+        clientMessageId
+      );
     }
     const remote = await clientForPhone(client, space.phone);
     return cacheRemoteOutbound(
       remote,
       space,
-      await remoteSend(remote, space.id, content)
+      await remoteSend(remote, space.id, content, clientMessageId)
     );
   },
 

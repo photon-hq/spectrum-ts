@@ -155,6 +155,71 @@ describe("iMessage remote reactToMessage", () => {
   });
 });
 
+describe("iMessage remote reactToMessage when the server returns the target", () => {
+  const readBackRemote = (guid: string) => {
+    const setReaction = vi.fn(() =>
+      Promise.resolve(sdkMessage({ guid } as Partial<SDKMessage>))
+    );
+    return {
+      remote: { messages: { setReaction } } as unknown as AdvancedIMessage,
+      setReaction,
+    };
+  };
+
+  it("does not reuse the target's guid as the reaction id", async () => {
+    const { remote } = readBackRemote("msg-guid");
+    const record = await reactToMessage(remote, "s1", target(), "👍", "key-1");
+
+    expect(record.id).not.toBe("msg-guid");
+    expect(record.id).toBe("msg-guid:reaction:out:key-1");
+  });
+
+  it("does not reuse the parent guid for a group part", async () => {
+    const { remote } = readBackRemote("parent-guid");
+    const record = await reactToMessage(
+      remote,
+      "s1",
+      target({ id: "p:2/parent-guid", parentId: "parent-guid", partIndex: 2 }),
+      "👍"
+    );
+
+    expect(record.id).not.toBe("parent-guid");
+    expect(record.id.startsWith("parent-guid:reaction:out:")).toBe(true);
+  });
+
+  it("leaves the original message cached under its own guid", async () => {
+    const { remote } = readBackRemote("msg-guid");
+    const cache = new MessageCache();
+    const original = target();
+    cache.set(original.id, original);
+
+    const record = await reactToMessage(remote, "s1", original, "👍");
+    cache.set(record.id, record as unknown as IMessageMessage);
+
+    expect(cache.get("msg-guid")).toBe(original);
+  });
+
+  it("does not copy the target's native fields onto the reaction", async () => {
+    const setReaction = vi.fn(() =>
+      Promise.resolve(
+        sdkMessage({
+          guid: "msg-guid",
+          isDelivered: true,
+          content: { text: "original text" },
+        } as Partial<SDKMessage>)
+      )
+    );
+    const remote = {
+      messages: { setReaction },
+    } as unknown as AdvancedIMessage;
+
+    const record = await reactToMessage(remote, "s1", target(), "👍");
+
+    expect(record).not.toHaveProperty("nativeText");
+    expect(record).not.toHaveProperty("isDelivered");
+  });
+});
+
 describe("iMessage remote toReactionMessages", () => {
   it("marks a fetched self-authored reaction target as outbound", async () => {
     const get = vi.fn((_message: string) => Promise.resolve(sdkMessage()));

@@ -146,7 +146,10 @@ const attachmentMetadataSchema = z
     isSticker: z.boolean(),
     mimeType: z.string(),
     originalGuid: z.string().optional(),
-    totalBytes: z.number().nonnegative(),
+    // Upstream iMessage attachments can carry a negative `totalBytes`; keep
+    // the native value here while cross-provider Attachment/Voice content
+    // omits `size`.
+    totalBytes: z.number(),
     transferState: z.enum([
       "pending",
       "transferring",

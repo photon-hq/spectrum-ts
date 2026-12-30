@@ -366,6 +366,31 @@ describe("curated Advanced iMessage metadata", () => {
     expect(metadata.reactionRecord?.targetPartIndex).toBeUndefined();
   });
 
+  it("preserves a negative attachment totalBytes through schema validation", () => {
+    const native = completeAdvancedMessage();
+    const metadata = toMessageMetadata({
+      ...native,
+      content: {
+        ...native.content,
+        attachments: native.content.attachments.map((attachment) => ({
+          ...attachment,
+          totalBytes: -1,
+        })),
+      },
+      placedStickers: native.placedStickers?.map((placed) => ({
+        ...placed,
+        sticker: placed.sticker
+          ? { ...placed.sticker, totalBytes: -1 }
+          : undefined,
+      })),
+    });
+
+    expect(metadata.attachmentMetadata[0]?.totalBytes).toBe(-1);
+    expect(metadata.placedStickers[0]?.sticker?.totalBytes).toBe(-1);
+    expect(nativeMessageMetadataSchema.parse(metadata)).toEqual(metadata);
+    expect(messageSchema.parse(metadata)).toEqual(metadata);
+  });
+
   it("maps classification and multipart state", () => {
     expect(toMessageMetadata(completeAdvancedMessage())).toMatchObject({
       groupTitle: "Current title",

@@ -14,6 +14,9 @@ export const DEFAULT_ATTACHMENT_NAME = "attachment";
 
 export type LocalAttachment = LocalIMessage["attachments"][number];
 
+const toAttachmentSize = (sizeBytes: number): number | undefined =>
+  Number.isSafeInteger(sizeBytes) && sizeBytes >= 0 ? sizeBytes : undefined;
+
 export const readLocalAttachment = async (
   att: LocalAttachment
 ): Promise<Buffer> => {
@@ -31,7 +34,7 @@ const toAttachmentContent = (att: LocalAttachment): Content => {
     id: att.id,
     name: att.fileName ?? DEFAULT_ATTACHMENT_NAME,
     mimeType: normalizeAppleAttachmentMimeType(att),
-    size: att.sizeBytes,
+    size: toAttachmentSize(att.sizeBytes),
     read: () => readLocalAttachment(att),
     stream: localPath
       ? async () =>
@@ -48,7 +51,7 @@ const toVoiceContent = (att: LocalAttachment, mimeType: string): Content => {
     id: att.id,
     name: att.fileName ?? undefined,
     mimeType,
-    size: att.sizeBytes,
+    size: toAttachmentSize(att.sizeBytes),
     read: () => readLocalAttachment(att),
     stream: localPath
       ? async () =>

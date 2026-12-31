@@ -17,9 +17,9 @@ for await (const event of app.typing) {
 
 The property name matches the event name the provider declared. Events are merged across every provider that emits them, and each payload is annotated with a `platform` field so you know the source.
 
-### Lazy streams
+### Lazy, multi-subscriber streams
 
-Event streams are created lazily on first access. Accessing `app.typing` once kicks off the underlying listener; subsequent iterations share the same source.
+Event streams are created lazily when iteration starts (`for await`), not when reading `app.typing` or narrowing `platform(app)`. Multiple concurrent `for await` loops on the same event property each receive their own independent fan-out without stealing events from one another, and breaking out of a loop leaves the property re-iterable. For regular providers, the underlying subscription closes automatically once the last active consumer detaches and reopens on the next iteration.
 
 ### Per-platform access
 

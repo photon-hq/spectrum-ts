@@ -51,6 +51,25 @@ if (message && imessage.is(message)) {
 The same guard works inside `for await (const [, message] of
 spectrum.messages)`.
 
+Some inbound events describe the conversation itself: someone shares their Name
+& Photo, renames a group, or adds or removes members. When they carry no
+readable content they arrive as `custom` content with
+`imessage_type: "unsupported-message"`. `isConversationEvent(message)` returns
+`true` for those events (`itemType` is `chatAction`, `groupNameChange` or
+`participantChange`), so an agent can skip them instead of replying to a
+message nobody wrote:
+
+```ts
+import { isConversationEvent } from "spectrum-ts/providers/imessage";
+
+for await (const [space, message] of spectrum.messages) {
+  if (imessage.is(message) && isConversationEvent(message)) {
+    continue;
+  }
+  // handle a message a person wrote
+}
+```
+
 `senderDeviceId` identifies the sender's verified signing identity. Dedicated
 and shared lines expose it on the message, including `space.getMessage()` and
 each part of a multipart message, when the server and underlying Advanced
